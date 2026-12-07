@@ -7,7 +7,9 @@ AddressSanitizer alone. The first input is the program compare is tried on. For 
 member's fields equal the Python split's byte for byte, its opcode
 dictionary (if it chose one) is opcodes.encode's, both readers read the
 other packer's members, and the liblzma build's members are the Python
-packer's byte for byte, given the same encoder setting (PROFILE)."""
+packer's byte for byte, given the same encoder setting (PROFILE). The
+fields command gives the Python split's fields and opcodes.encode's
+dictionary, and heddle.pack with native= the Python packer's member."""
 import atexit
 import lzma
 import os
@@ -105,6 +107,12 @@ def check(name, data, bounds=None):
             assert table == opcodes.encode(tokens), f"{name}: {packer}'s opcode dictionary"
         if packer == "liblzma":
             assert member == heddle.member(fields, len(data), PROFILE, tokens), f"{name}: not Python's member"
+        lo, hi = bounds if bounds is not None else heddle.code_bounds(data)
+        got, encoded = split.fields(packers[packer], data, lo, hi)
+        assert got == fields, f"{name}: {packer}'s fields command is not the Python split"
+        assert encoded == (opcodes.encode(tokens) if tokens else b""), f"{name}: {packer}'s fields dictionary"
+        if packer == "sdk":
+            assert heddle.pack(data, bounds, native=packers[packer]) == python, f"{name}: pack(native=)"
         for written in (member, python):          # the C reader, through the command
             (tmp / "member").write_bytes(written)
             run(packer, "unpack", tmp / "member", out)
@@ -183,6 +191,12 @@ for args in (("pack", tmp / "image", tmp / "member", "--code", 5, 101), ("pack",
 for args in (("pack", tmp / "image"), ("unpack", tmp / "image", tmp / "out", "--code", 0, 1), ("mend",),
              ("pack", tmp / "image", tmp / "member", "--code", "0x", 1)):
     assert run("sdk", *args, ok=False).returncode == 2, args
+for lo, hi in ((5, 101), (9, 8)):
+    try:
+        split.fields(packers["sdk"], bytes(100), lo, hi)
+        raise AssertionError("the fields command took bounds outside the image")
+    except ValueError as exc:
+        assert str(exc) == "invalid image size or code bounds", exc
 run("sdk", "pack", tmp / "image", tmp / "member", "--code", 3, 50)
 member = bytearray((tmp / "member").read_bytes())
 member[20] ^= 1

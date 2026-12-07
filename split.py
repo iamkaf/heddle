@@ -1,5 +1,6 @@
 """Reversible x86-64 field filter. Both walkers must follow the same grammar."""
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -195,29 +196,107 @@ def join(data, n, legacy=False):
 def check(stream, streams, mem, build="build", src=None):
     """unpack.c and unsplit.c, compiled for this machine, on the packed
     stream: they must give mem, and leave
-    their scratch all zeros. streams: what the stream unpacks to."""
+    their scratch all zeros. streams: what the stream unpacks to. The
+    program is built once and kept in build (built())."""
     # The embedding build supplies its native round-trip checker beside this
     # module, or names it in src (tests/unpacked.c is one).
     src = src or os.path.join(os.path.dirname(os.path.abspath(__file__)), "unpacked.c")
-    # $CC, as the tests take it, else gcc; on Windows clang, since a gcc
-    # first on PATH there may be a cross compiler, for programs this machine
-    # cannot run. Windows also wants the program named .exe.
-    cc = os.environ.get("CC") or ("clang" if os.name == "nt" else "gcc")
-    import tempfile
-    with tempfile.TemporaryDirectory(dir=build) as tmp:
-        tmp = os.path.abspath(tmp)
-        tool = os.path.join(tmp, "unpacked" + (".exe" if os.name == "nt" else ""))
-        if os.path.splitext(os.path.basename(cc))[0].lower() == "cl":   # MSVC
-            subprocess.run([cc, "/nologo", "/std:c11", "/O1", "/W4", "/WX", src,
-                            f"/Fo{tmp}\\", f"/Fe{tool}"], check=True)
-        else:
-            subprocess.run([cc, "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror",
-                            "-o", tool, src], check=True)
-        r = subprocess.run([tool, str(len(mem)), str(streams)], input=stream,
-                           capture_output=True)
+    tool = built(build, "unpacked", [src], strict=True)
+    r = subprocess.run([tool, str(len(mem)), str(streams)], input=stream,
+                       capture_output=True)
     if r.returncode or r.stdout != bytes(mem):
         sys.exit("split: native decoder does not make the program again"
                  f" ({r.stderr.decode().strip() or 'other bytes'})")
+
+
+# The C packer's files (README.md), in the order native() takes them.
+PACKER = ("pack.c", "unpack.c", "unsplit.c", "lzma/LzmaEnc.c", "lzma/LzFind.c", "lzma/Bra86.c")
+
+
+def native(build="build", sources=None, include=()):
+    """The C packer, pack.c, built for this machine once and kept in build
+    (built()): its path, for heddle.pack(native=...), which takes the fields
+    from it (fields()) and gives the same member, many times faster. An
+    embedder that keeps the files elsewhere names them in sources, in
+    PACKER's order, and the directories of the headers they include from
+    elsewhere in include."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    sources = [os.path.join(here, s) for s in PACKER] if sources is None else list(sources)
+    return built(build, "heddle", sources, include, ("HEDDLE_CHECKED", "_7ZIP_ST"))
+
+
+def fields(program, mem, lo, hi, build=None):
+    """split()'s fields of mem with its code at [lo, hi), and opcodes.encode()'s
+    dictionary of its tokens (b"" when no form repeats), made by the C
+    packer, program (native()), which reads them back before it gives them:
+    the same bytes as split() and encode(), held to them by tests/pack.py."""
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=build) as tmp:
+        image, out = os.path.join(tmp, "image"), os.path.join(tmp, "fields")
+        with open(image, "wb") as f:
+            f.write(mem)
+        r = subprocess.run([program, "fields", image, out, "--code", str(lo), str(hi)],
+                           capture_output=True)
+        if r.returncode:
+            raise ValueError(r.stderr.decode().strip().removeprefix("heddle: ") or "the C packer failed")
+        with open(out, "rb") as f:
+            data = f.read()
+    n, = struct.unpack_from("<I", data)
+    return data[4:4 + n], data[4 + n:]
+
+
+def built(build, name, sources, include=(), defines=(), strict=False):
+    """A program of sources compiled for this machine with $CC, as the
+    tests take it, else gcc; on Windows clang, since a gcc first on PATH
+    there may be a cross compiler, for programs this machine cannot run.
+    Kept in build as NAME-HASH, by a hash of the compiler, the defines and
+    every file the sources include by a quoted name, so a second call, or
+    another process sharing build, finds it made. strict: every warning is
+    an error, as for a program of this repository's own files alone."""
+    import hashlib
+    import tempfile
+    cc = os.environ.get("CC") or ("clang" if os.name == "nt" else "gcc")
+    msvc = os.path.splitext(os.path.basename(cc))[0].lower() == "cl"
+    key = hashlib.sha256(repr((cc, sorted(defines), strict)).encode())
+    seen, todo = [], [os.path.abspath(s) for s in sources]
+    while todo:                         # the sources, and what they include, each once
+        path = todo.pop(0)
+        if path in seen:
+            continue
+        seen.append(path)
+        with open(path, "rb") as f:
+            text = f.read()
+        key.update(len(text).to_bytes(8, "little") + text)
+        for name_ in re.findall(rb'^\s*#\s*include\s+"([^"]+)"', text, re.M):
+            for d in (os.path.dirname(path), *include):
+                p = os.path.abspath(os.path.join(d, name_.decode()))
+                if os.path.isfile(p):
+                    todo.append(p)
+                    break
+    exe = ".exe" if os.name == "nt" else ""
+    tool = os.path.abspath(os.path.join(build, f"{name}-{key.hexdigest()[:16]}{exe}"))
+    if os.path.isfile(tool):
+        return tool
+    os.makedirs(build, exist_ok=True)
+    level = 1 if strict else 2          # the round trip's check as it always was; the packer at speed
+    with tempfile.TemporaryDirectory(dir=build) as tmp:
+        made = os.path.join(tmp, name + exe)
+        if msvc:
+            subprocess.run([cc, "/nologo", "/std:c11", f"/O{level}",
+                            *(["/W4", "/WX"] if strict else []), *(f"/D{d}" for d in defines),
+                            *(f"/I{d}" for d in include), *sources, f"/Fo{tmp}\\", f"/Fe{made}"],
+                           check=True, stdout=subprocess.DEVNULL)
+        else:
+            subprocess.run([cc, "-std=c11", f"-O{level}",
+                            *(["-Wall", "-Wextra", "-Werror"] if strict else []),
+                            *(f"-D{d}" for d in defines), *(f"-I{d}" for d in include),
+                            "-o", made, *sources], check=True)
+        try:
+            os.replace(made, tool)      # whole or not at all, whoever else builds it
+        except OSError:                 # Windows: another made it and runs it now
+            if not os.path.isfile(tool):
+                raise
+    return tool
 
 
 def tables():

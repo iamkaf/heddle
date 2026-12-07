@@ -590,6 +590,34 @@ static void pack(buf *out, const uint8_t *mem, size_t n, size_t lo, size_t hi)
     free(image), free(scratch), free(fields.b), free(tokens.b);
 }
 
+int heddle_join(uint8_t *, uint32_t, uint8_t *, uint32_t, int);     /* unsplit.c */
+
+/* The filter alone, for a packer that compresses elsewhere (heddle.py's
+   pack(native=...)): a u32, the length of mem's fields, the fields as
+   split.py makes them, then opcodes.py's dictionary of them, empty when no
+   form repeats. The C reader's join makes the input again from the fields
+   before they are given. */
+static void fields_of(buf *out, const uint8_t *mem, size_t n, size_t lo, size_t hi)
+{
+    buf fields = { 0 }, tokens = { 0 }, dict = { 0 };
+    split(&fields, mem, n, lo, hi, &tokens);
+    if (fields.n > LIMIT)
+        die("an image is at most 0xffffff00 bytes");
+    if (tokens.n > 4)
+        encode(&dict, st[OP].b, &tokens);
+    uint8_t *image = malloc(n + 1), *scratch = malloc(fields.n);
+    if (!image || !scratch)
+        die("out of memory");
+    memcpy(scratch, fields.b, fields.n);
+    if (heddle_join(image, (uint32_t)n, scratch, (uint32_t)fields.n, 'S') || memcmp(image, mem, n))
+        die("the fields do not make the input again");
+    out->n = 0;
+    put4(out, (uint32_t)fields.n);
+    put(out, fields.b, fields.n);
+    put(out, dict.b, dict.n);
+    free(image), free(scratch), free(fields.b), free(tokens.b), free(dict.b);
+}
+
 /* ---- Files ---- */
 
 static uint64_t rd(const uint8_t *d, size_t n, uint64_t off, int bytes)
@@ -752,6 +780,7 @@ static void usage(void)
 {
     fputs("usage: heddle pack INPUT OUTPUT [--code LO HI]\n"
           "       heddle unpack INPUT OUTPUT\n"
+          "       heddle fields INPUT OUTPUT [--code LO HI]\n"
           "       heddle compare INPUT [--code LO HI]\n", stderr);
     exit(2);
 }
@@ -788,7 +817,8 @@ int main(int argc, char **argv)
     int paths = 0, bounded = 0, want;
     uint64_t lo = 0, hi = 0;
 
-    want = !strcmp(cmd, "compare") ? 1 : !strcmp(cmd, "pack") || !strcmp(cmd, "unpack") ? 2 : 0;
+    want = !strcmp(cmd, "compare") ? 1
+         : !strcmp(cmd, "pack") || !strcmp(cmd, "unpack") || !strcmp(cmd, "fields") ? 2 : 0;
     if (!want)
         usage();
     for (int i = 2; i < argc; i++)
@@ -829,6 +859,12 @@ int main(int argc, char **argv)
         l = (size_t)lo, h = (size_t)hi;
     } else
         code_bounds(in.b, in.n, &l, &h);
+    if (!strcmp(cmd, "fields")) {
+        fields_of(&out, in.b, in.n, l, h);
+        spill(path[1], out.b, out.n);
+        free(in.b), free(out.b);
+        return 0;
+    }
     pack(&out, in.b, in.n, l, h);
     if (!strcmp(cmd, "pack"))
         spill(path[1], out.b, out.n);

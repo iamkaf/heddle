@@ -38,6 +38,7 @@ cc -O2 -DHEDDLE_CHECKED -D_7ZIP_ST pack.c unpack.c unsplit.c lzma/LzmaEnc.c lzma
 ./heddle unpack ls.hdl ls.out
 cmp /usr/bin/ls ls.out
 ./heddle pack image.bin image.hdl --code 0x2000 0x8000
+./heddle fields image.bin image.fields --code 0x2000 0x8000
 ```
 
 On Windows, build it with MSVC from a Developer Command Prompt (Visual Studio 2022 Build Tools). MinGW hasn't been tested.
@@ -46,13 +47,15 @@ On Windows, build it with MSVC from a Developer Command Prompt (Visual Studio 20
 cl /O2 /DHEDDLE_CHECKED /D_7ZIP_ST pack.c unpack.c unsplit.c lzma/LzmaEnc.c lzma/LzFind.c lzma/Bra86.c /Fe:heddle.exe
 ```
 
-Heddle finds the code in little-endian x86-64 ELF and PE files by their .text section. For files without section headers, and for raw images, pass the code's file offsets with `--code LO HI`, where `LO` is inclusive and `HI` is exclusive. `compare` also measures BCJ2 if `7z` or `7zz` is installed. Every `pack` decodes its output with the C reader before writing it. `unpack` restores the file's contents but not its permissions.
+Heddle finds the code in little-endian x86-64 ELF and PE files by their .text section. For files without section headers, and for raw images, pass the code's file offsets with `--code LO HI`, where `LO` is inclusive and `HI` is exclusive. `compare` also measures BCJ2 if `7z` or `7zz` is installed. Every `pack` decodes its output with the C reader before writing it. `unpack` restores the file's contents but not its permissions. `fields` runs the filter alone, for a packer that compresses elsewhere: it writes the length of the fields as a little-endian u32, the fields (the bytes a member's LZMA streams hold, FORMAT.md), then the opcode dictionary `opcodes.encode` makes of them, which is empty when no form repeats. It too checks its fields with the C reader first.
 
 `pack.c` is the packer to use. `heddle.py`, with `split.py` and `opcodes.py`, is the Python reference implementation the format was developed in, and `tests/pack.py` checks the C packer against it. `python3 heddle.py` accepts the same commands as `./heddle`. Its API is:
 
-- `heddle.pack(data, bounds=None, profile=heddle.LZMA)`. A profile can change how hard the encoder searches, but not the stream's lc/lp/pb settings or a window over 8 MiB, since the member doesn't record them.
+- `heddle.pack(data, bounds=None, profile=heddle.LZMA, native=None)`. A profile can change how hard the encoder searches, but not the stream's lc/lp/pb settings or a window over 8 MiB, since the member doesn't record them. With `native`, the path of the C packer built for this machine, the C packer makes the fields and the opcode dictionary and Python compresses them: the same member, several times faster. `split.native(build)` builds it with `$CC` (Clang on Windows) and keeps it in the directory `build`, named by a hash of the compiler and the files, so it is built once.
 - `heddle.unpack(member, limit=256 << 20)`
 - `heddle.compare(data, bounds=None)`
+
+`python3 heddle.py` packs the core of Pinion in 1.6 seconds on an 8-core Ryzen, and 0.4 with `native`. Either way, a member's LZMA streams are compressed side by side, in threads.
 
 The encoder in `lzma/` is Igor Pavlov's LZMA SDK 9.20 from [7-zip.org](https://www.7-zip.org/a/lzma920.tar.bz2), unmodified and in the public domain (`lzma/LICENSE`). It packs Pinion's core to 560,428 bytes, close to liblzma's 560,389 and better than the SDK's latest release, 26.01, at 561,482. On the five other programs it packs to 155,490 bytes, against 155,617 from the Python packer. To compress with liblzma instead, build with `-DHEDDLE_LIBLZMA -llzma` in place of `lzma/LzmaEnc.c` and `lzma/LzFind.c`. That build's output is byte-identical to the Python packer's with the same settings.
 
@@ -107,7 +110,8 @@ To test other files, pass them as arguments, writing raw images as `FILE:LO:HI`.
 - its opcode dictionary matches `opcodes.encode`'s;
 - each packer's members decode with the other's reader;
 - the liblzma build's members are identical to the Python packer's;
-- both refuse malformed headers with the same messages.
+- both refuse malformed headers with the same messages;
+- the `fields` command gives the Python split's fields and dictionary, and `heddle.pack` with `native` gives the Python packer's member.
 
 It takes the same arguments as `test.py`, also supports `CC=cl`, and tries `compare` on the first input. It runs in about 20 seconds.
 

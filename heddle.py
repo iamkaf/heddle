@@ -8,6 +8,7 @@ import struct
 import subprocess
 import tempfile
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import opcodes
@@ -88,36 +89,57 @@ def jcc_xor(fields, inverse=False):
     return data
 
 
-def grouped(fields, profile, size, tokens):
+def grouped(fields, profile, size, tokens=None, encoded=None, pool=None):
+    """The blocks of a grouped member, and whether the JCC stream's XOR
+    made its block smaller: each block's tries compressed side by side in
+    pool, if one is given. encoded: opcodes.encode(tokens), if made already."""
     lengths = struct.unpack_from(f"<{split.NS}I", fields, 8)
     head = 8 + 4 * split.NS
-    payload = bytearray()
-    used_xor = False
+    jcc_index = split.ORDER.index(split.JCC)
+    jcc = head + sum(lengths[:jcc_index])
+    tries = []
     start = 0
     for stop, lc, lp, pb in GROUPS:
         end = len(fields) if stop is None else head + sum(lengths[:stop])
         if start < end:
             filters = [dict(profile, lc=lc, lp=lp, pb=pb)]
-            block = compress(fields[start:end], filters)
-            jcc_index = split.ORDER.index(split.JCC)
-            jcc = head + sum(lengths[:jcc_index])
+            block = [later(pool, fields[start:end], filters), None, None]
             if start <= jcc < end and lengths[jcc_index]:
-                other = compress(jcc_xor(fields)[start:end], filters)
-                if len(other) < len(block):
-                    used_xor, block = True, other
-            props = (pb * 5 + lp) * 9 + lc
-            if stop == split.OP + 1 and tokens:
-                encoded = opcodes.encode(tokens)
+                block[1] = later(pool, jcc_xor(fields)[start:end], filters)
+            if stop == split.OP + 1 and (tokens or encoded):
+                if encoded is None:
+                    encoded = opcodes.encode(tokens)
                 if 0 < len(encoded) <= size:
-                    candidate = struct.pack("<I", len(encoded)) + compress(encoded, filters)
-                    if len(candidate) < len(block):
-                        props, block = 253, candidate
-            if len(block) > LIMIT:
-                return None, False
-            payload += struct.pack("<BII", props, len(block), end - start)
-            payload += block
+                    block[2] = later(pool, encoded, filters)
+            tries.append(((pb * 5 + lp) * 9 + lc, end - start, block))
         start = end
+    payload = bytearray()
+    used_xor = False
+    for props, raw, (plain, xored, dictionary) in tries:
+        block = plain()
+        if xored:
+            other = xored()
+            if len(other) < len(block):
+                used_xor, block = True, other
+        if dictionary:
+            candidate = struct.pack("<I", len(encoded)) + dictionary()
+            if len(candidate) < len(block):
+                props, block = 253, candidate
+        if len(block) > LIMIT:
+            return None, False
+        payload += struct.pack("<BII", props, len(block), raw)
+        payload += block
     return bytes(payload), used_xor
+
+
+def later(pool, data, filters):
+    """compress(data, filters), begun in pool if there is one: what gives
+    its bytes. liblzma lets go of Python's lock while it works, so the
+    tries of a member compress side by side, the same bytes either way."""
+    if pool is None:
+        out = compress(data, filters)
+        return lambda: out
+    return pool.submit(compress, data, filters).result
 
 
 # A member's header names no LZMA settings: both readers decode a solid
@@ -141,27 +163,40 @@ def check_profile(profile):
         raise ValueError("a profile keeps lc/lp/pb 3/0/2, which the readers assume")
 
 
-def member(fields, size, profile=LZMA, tokens=None):
+def member(fields, size, profile=LZMA, tokens=None, encoded=None):
+    """A member of fields, an image of size bytes split (split.split()):
+    tokens, the split's, for the opcode dictionary, or encoded, the
+    dictionary made already (opcodes.encode(tokens), as split.fields()
+    gives it)."""
     check_profile(profile)
     if size > 0xFFFFFF00 or len(fields) > LIMIT:
         raise ValueError("an image is at most 0xffffff00 bytes")
-    payload = compress(fields, [profile])
-    magic = b"HDS2"
-    # Very small members cannot recover the block headers.
-    if len(fields) >= 1024:
-        blocks, used_xor = grouped(fields, profile, size, tokens)
-        if blocks is not None and len(blocks) < len(payload):
-            payload = blocks
-            magic = b"HDX2" if used_xor else b"HDB2"
+    with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
+        solid = later(pool, fields, [profile])
+        magic = b"HDS2"
+        # Very small members cannot recover the block headers.
+        blocks = grouped(fields, profile, size, tokens, encoded, pool) if len(fields) >= 1024 else (None, False)
+        payload = solid()
+    if blocks[0] is not None and len(blocks[0]) < len(payload):
+        payload = blocks[0]
+        magic = b"HDX2" if blocks[1] else b"HDB2"
     if 16 + len(payload) > LIMIT:
         raise ValueError("a member is at most 4 GiB - 1 bytes, the C reader's limit")
     header = struct.pack("<4sII", magic, size, len(fields))
     return header + struct.pack("<I", zlib.crc32(payload, zlib.crc32(header))) + payload
 
 
-def pack(data, bounds=None, profile=LZMA):
+def pack(data, bounds=None, profile=LZMA, native=None):
+    """The member of data, its code at bounds (file offsets [lo, hi)), else
+    its .text. native: the C packer built for this machine (split.native()),
+    which makes the fields and their dictionary, the same bytes as split()
+    and opcodes.encode() at C's speed; LZMA is still this module's."""
+    lo, hi = bounds if bounds is not None else code_bounds(data)
+    if native is not None:
+        fields, encoded = split.fields(native, data, lo, hi)
+        return member(fields, len(data), profile, encoded=encoded)
     tokens = []
-    fields = split.split(data, *(bounds if bounds is not None else code_bounds(data)), tokens=tokens)
+    fields = split.split(data, lo, hi, tokens=tokens)
     return member(fields, len(data), profile, tokens)
 
 
