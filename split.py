@@ -282,10 +282,19 @@ def built(build, name, sources, include=(), defines=(), strict=False):
     with tempfile.TemporaryDirectory(dir=build) as tmp:
         made = os.path.join(tmp, name + exe)
         if msvc:
-            subprocess.run([cc, "/nologo", "/std:c11", f"/O{level}",
-                            *(["/W4", "/WX"] if strict else []), *(f"/D{d}" for d in defines),
-                            *(f"/I{d}" for d in include), *sources, f"/Fo{tmp}\\", f"/Fe{made}"],
-                           check=True, stdout=subprocess.DEVNULL)
+            # /wd4459: a local named as a file-scope one. The round trip
+            # builds unpack.c and unsplit.c as one unit, so the decoder's
+            # locals meet the other file's statics (in, code, dst); gcc and
+            # clang's -Wall -Wextra do not warn of it either. cl writes its
+            # diagnostics to stdout: shown only when it fails.
+            r = subprocess.run([cc, "/nologo", "/std:c11", f"/O{level}",
+                                *(["/W4", "/WX", "/wd4459"] if strict else []),
+                                *(f"/D{d}" for d in defines), *(f"/I{d}" for d in include),
+                                *sources, f"/Fo{tmp}\\", f"/Fe{made}"],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            if r.returncode:
+                sys.stderr.write(r.stdout)
+                raise subprocess.CalledProcessError(r.returncode, r.args)
         else:
             subprocess.run([cc, "-std=c11", f"-O{level}",
                             *(["-Wall", "-Wextra", "-Werror"] if strict else []),
