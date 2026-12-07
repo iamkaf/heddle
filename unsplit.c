@@ -1,7 +1,9 @@
 /* Restore the field streams written by split.py and clear the scratch buffer. */
 
 #include <stdint.h>
-#ifdef _MSC_VER                /* MSVC, for the packer: its own words for the same */
+/* MSVC, for the packer: its own words for the same. Clang for Windows
+   says _MSC_VER too, and has the originals. */
+#if defined _MSC_VER && !defined __clang__
 #include <string.h>
 #define __builtin_memcpy memcpy
 #define __attribute__(x)
