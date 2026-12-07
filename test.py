@@ -455,3 +455,19 @@ with tempfile.TemporaryDirectory() as tmp:
                         "unpack.c", "unsplit.c", "-o", exe], check=True)
     subprocess.run([exe], input=cases, check=True)
 print(f"{count} native decoder cases passed")
+
+# split.check, the round trip an embedder runs as it packs: a native checker
+# (tests/unpacked.c here), built for this machine with $CC, must make the
+# image again from the member, and refuse other bytes.
+image = (fixtures / "v1.bin").read_bytes()
+member = heddle.pack(image, (300, 2089))
+need, = struct.unpack_from("<I", member, 8)
+with tempfile.TemporaryDirectory() as tmp:
+    split.check(member, need, image, tmp, src=str(fixtures / "unpacked.c"))
+    try:
+        split.check(member, need, image[:-1] + bytes([image[-1] ^ 1]), tmp, src=str(fixtures / "unpacked.c"))
+    except SystemExit as exc:
+        assert "does not make the program again" in str(exc), exc
+    else:
+        raise AssertionError("split.check accepted other bytes")
+print("split.check's native round trip passed")

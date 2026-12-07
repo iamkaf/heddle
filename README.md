@@ -97,6 +97,8 @@ Heddle builds on earlier work. BCJ converts branch targets, BCJ2 moves branch op
 - damaged members, invalid sizes and malformed inner streams, with their checksums recomputed. Every damaged member must get the same verdict from the Python and C readers;
 - exact LZMA symbol sequences from `tests/lzma1.py`, covering both sides of the whole-stream rule.
 
+It also runs `split.check`, the round trip an embedder can run as it packs: the embedder's own program on the member, here `tests/unpacked.c`, compiled for this machine with `$CC`, or with GCC when `CC` is unset (Clang on Windows), must give back the image and leave the scratch buffer clear.
+
 To test other files, pass them as arguments, writing raw images as `FILE:LO:HI`. On macOS, where programs are Mach-O, pass an x86-64 slice (`lipo -thin x86_64`) with the bounds of its `__text` section. With `CC=cl`, from a Developer Command Prompt, the tests build with MSVC and its AddressSanitizer. MSVC has no UndefinedBehaviorSanitizer.
 
 `CC=clang python3 tests/pack.py` builds the C packer with both sanitizers, plus a liblzma build when liblzma is installed, and checks it against the Python packer. For every input:

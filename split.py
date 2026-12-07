@@ -192,18 +192,27 @@ def join(data, n, legacy=False):
     return bytes(out[:hi]) + raw[lo:lo + n - hi]
 
 
-def check(stream, streams, mem, build="build"):
+def check(stream, streams, mem, build="build", src=None):
     """unpack.c and unsplit.c, compiled for this machine, on the packed
     stream: they must give mem, and leave
     their scratch all zeros. streams: what the stream unpacks to."""
-    here = os.path.dirname(os.path.abspath(__file__))
-    src = os.path.join(here, "unpacked.c")
-    # The embedding build supplies its native round-trip checker beside this module.
+    # The embedding build supplies its native round-trip checker beside this
+    # module, or names it in src (tests/unpacked.c is one).
+    src = src or os.path.join(os.path.dirname(os.path.abspath(__file__)), "unpacked.c")
+    # $CC, as the tests take it, else gcc; on Windows clang, since a gcc
+    # first on PATH there may be a cross compiler, for programs this machine
+    # cannot run. Windows also wants the program named .exe.
+    cc = os.environ.get("CC") or ("clang" if os.name == "nt" else "gcc")
     import tempfile
     with tempfile.TemporaryDirectory(dir=build) as tmp:
-        tool = os.path.abspath(os.path.join(tmp, "unpacked"))
-        subprocess.run(["gcc", "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror",
-                        "-o", tool, src], check=True)
+        tmp = os.path.abspath(tmp)
+        tool = os.path.join(tmp, "unpacked" + (".exe" if os.name == "nt" else ""))
+        if os.path.splitext(os.path.basename(cc))[0].lower() == "cl":   # MSVC
+            subprocess.run([cc, "/nologo", "/std:c11", "/O1", "/W4", "/WX", src,
+                            f"/Fo{tmp}\\", f"/Fe{tool}"], check=True)
+        else:
+            subprocess.run([cc, "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror",
+                            "-o", tool, src], check=True)
         r = subprocess.run([tool, str(len(mem)), str(streams)], input=stream,
                            capture_output=True)
     if r.returncode or r.stdout != bytes(mem):
