@@ -905,14 +905,14 @@ static int option(setting *s, const char *name, const char *value)
     static const char *const finders[] = { "hc3", "hc4", "bt2", "bt3", "bt4" };
     static const unsigned mfs[] = { MF_HC3, MF_HC4, MF_BT2, MF_BT3, MF_BT4 };
     uint64_t v;
-    int k = 0;
+    int f = 0;
 
     if (!strcmp(name, "--mf")) {
-        while (k < 5 && strcmp(value, finders[k]))
-            k++;
-        if (k == 5)
+        while (f < 5 && strcmp(value, finders[f]))
+            f++;
+        if (f == 5)
             usage();
-        s->mf = mfs[k];
+        s->mf = mfs[f];
     } else if (!strcmp(name, "--mode")) {
         if (strcmp(value, "fast") && strcmp(value, "normal"))
             usage();
