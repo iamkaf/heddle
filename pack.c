@@ -471,13 +471,16 @@ static void release(void *p, void *q) { (void)p; free(q); }
 static ISzAlloc heap = { alloc, release };
 
 /* The SDK's names for the setting. Its own default depth is not
-   liblzma's, so 0 is given as liblzma's. */
+   liblzma's, so 0 is given as liblzma's. A window larger than the input
+   finds nothing more, and the SDK clears a hash table as large as the
+   window before it starts: so the window is cut to the input. */
 static void compress(buf *out, const uint8_t *in, size_t n, const setting *s, unsigned lc, unsigned lp, unsigned pb)
 {
     CLzmaEncProps props;
     unsigned tree = s->mf >> 4 & 1;
     LzmaEncProps_Init(&props);
-    props.level = 9, props.dictSize = s->dict_size, props.algo = s->mode == MODE_NORMAL;
+    props.level = 9, props.dictSize = s->dict_size < n ? s->dict_size : n < 4096 ? 4096 : (uint32_t)n;
+    props.algo = s->mode == MODE_NORMAL;
     props.btMode = (int)tree, props.numHashBytes = (int)(s->mf & 15), props.fb = (int)s->nice_len;
     props.mc = s->depth ? s->depth : tree ? 16 + s->nice_len / 2 : 4 + s->nice_len / 4;
     props.numThreads = 1, props.writeEndMark = 1;
