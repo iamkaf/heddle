@@ -61,7 +61,7 @@ Heddle finds the code in little-endian x86-64 ELF and PE files by their .text se
 - `heddle.unpack(member, limit=256 << 20)`
 - `heddle.compare(data, bounds=None)`
 
-`python3 heddle.py` packs the core of Pinion in 1.6 seconds on an 8-core Ryzen, and 0.4 with `native`. Either way, a member's LZMA streams are compressed side by side, in threads.
+`python3 heddle.py` packs the core of Pinion in 1.6 seconds on an 8-core Ryzen, and 0.4 with `native`. Either way, a member's LZMA streams are compressed side by side, in threads, as the C packer compresses them.
 
 The encoder in `lzma/` is Igor Pavlov's LZMA SDK 9.20 from [7-zip.org](https://www.7-zip.org/a/lzma920.tar.bz2), unmodified and in the public domain (`lzma/LICENSE`). It packs Pinion's core to 560,428 bytes, close to liblzma's 560,389 and better than the SDK's latest release, 26.01, at 561,482. On the five other programs it packs to 155,490 bytes, against 155,617 from the Python packer. To compress with liblzma instead, build with `-DHEDDLE_LIBLZMA -llzma` in place of `lzma/LzmaEnc.c` and `lzma/LzFind.c`. That build's output is byte-identical to the Python packer's with the same settings.
 
