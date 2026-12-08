@@ -259,7 +259,7 @@ def expand_member(data, limit=256 << 20):
     return bytes(fields), size, magic
 
 
-def compare(data, bounds=None):
+def compare(data, bounds=None, profile=LZMA):
     tokens = []
     fields = split.split(data, *(bounds if bounds is not None else code_bounds(data)), tokens=tokens)
     bcj2 = None
@@ -274,8 +274,8 @@ def compare(data, bounds=None):
             listing = subprocess.check_output([seven, "l", "-slt", "a.7z"], cwd=tmp,
                                               env=dict(os.environ, LC_ALL="C"), text=True)
             bcj2 = int(re.search(r"^Packed Size = (\d+)", listing, re.M)[1])
-    return (len(data), len(compress(data)), len(compress(data, [dict(id=lzma.FILTER_X86), LZMA])),
-            bcj2, len(member(fields, len(data), tokens=tokens)) - 16)
+    return (len(data), len(compress(data, [profile])), len(compress(data, [dict(id=lzma.FILTER_X86), profile])),
+            bcj2, len(member(fields, len(data), profile, tokens)) - 16)
 
 
 def main():
@@ -288,14 +288,28 @@ def main():
             cmd.add_argument("output", type=Path)
         if name != "unpack":
             cmd.add_argument("--code", nargs=2, type=lambda s: int(s, 0), metavar=("LO", "HI"))
+            # The encoder's setting, over LZMA's, as pack.c takes it.
+            cmd.add_argument("--dict-size", type=lambda s: int(s, 0))
+            cmd.add_argument("--nice-len", type=lambda s: int(s, 0))
+            cmd.add_argument("--depth", type=lambda s: int(s, 0))
+            cmd.add_argument("--mf", choices=("hc3", "hc4", "bt2", "bt3", "bt4"))
+            cmd.add_argument("--mode", choices=("fast", "normal"))
     args = parser.parse_args()
+    profile = dict(LZMA)
+    for key in ("dict_size", "nice_len", "depth"):
+        if getattr(args, key, None) is not None:
+            profile[key] = getattr(args, key)
+    if getattr(args, "mf", None):
+        profile["mf"] = getattr(lzma, "MF_" + args.mf.upper())
+    if getattr(args, "mode", None):
+        profile["mode"] = getattr(lzma, "MODE_" + args.mode.upper())
     try:
         data = args.input.read_bytes()
         if args.cmd == "compare":
             print("input\tLZMA\tx86 BCJ\tBCJ2\theddle")
-            print(*("n/a" if n is None else n for n in compare(data, args.code)), sep="\t")
+            print(*("n/a" if n is None else n for n in compare(data, args.code, profile)), sep="\t")
         else:
-            args.output.write_bytes(unpack(data) if args.cmd == "unpack" else pack(data, args.code))
+            args.output.write_bytes(unpack(data) if args.cmd == "unpack" else pack(data, args.code, profile))
     except (ValueError, OSError, struct.error, lzma.LZMAError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"heddle: {exc}\n")
 

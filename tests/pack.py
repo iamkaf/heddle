@@ -204,6 +204,34 @@ member[20] ^= 1
 r = run("sdk", "unpack", tmp / "member", tmp / "out", ok=False)
 assert r.returncode == 1 and r.stderr == b"heddle: invalid member\n", r.stderr
 
+# The encoder's setting as options: a window small enough that a repeat
+# past it is lost (floplib's core takes heddle.CORE_LZMA's 2 MiB so), and
+# one that changes every key. The liblzma build gives the Python packer's
+# member with the same profile; each build's member reads back.
+head = rng.randbytes(1 << 16)
+far = head + rng.randbytes(3 << 15) + head
+settings = ((["--dict-size", 1 << 16], dict(PROFILE, dict_size=1 << 16)),
+            (["--dict-size", 1 << 20, "--nice-len", 32, "--depth", 0, "--mf", "bt4", "--mode", "fast"],
+             dict(PROFILE, dict_size=1 << 20, nice_len=32, depth=0, mf=lzma.MF_BT4, mode=lzma.MODE_FAST)),
+            (["--mf", "hc4", "--nice-len", 16], dict(PROFILE, mf=lzma.MF_HC4, nice_len=16)))
+(tmp / "image").write_bytes(far)
+for packer in packers:
+    run(packer, "pack", tmp / "image", tmp / "member", "--code", 0, 0)
+    whole = (tmp / "member").read_bytes()
+    for options, profile in settings:
+        run(packer, "pack", tmp / "image", tmp / "member", "--code", 0, 0, *options)
+        member = (tmp / "member").read_bytes()
+        assert heddle.unpack(member) == far, options
+        if packer == "liblzma":
+            assert member == heddle.pack(far, (0, 0), profile), f"{options}: not Python's member"
+        if options[:2] == ["--dict-size", 1 << 16]:
+            assert len(member) > len(whole) + 60000, "the window is not the one given"
+for options in (["--dict-size", (1 << 23) + 1], ["--dict-size", 4095], ["--nice-len", 274], ["--mf", "bt5"],
+                ["--mode", "ultra"], ["--depth", 1 << 32]):
+    assert run("sdk", "pack", tmp / "image", tmp / "member", *options, ok=False).returncode == 2, options
+for cmd in (["fields", tmp / "image", tmp / "out"], ["unpack", tmp / "member", tmp / "out"]):
+    assert run("sdk", *cmd, "--mf", "bt4", ok=False).returncode == 2, cmd
+
 # Compare: the heddle column is the member's payload; with liblzma, the
 # LZMA and x86 BCJ columns are liblzma's with the same setting, so the
 # SDK's x86 converter is liblzma's. BCJ2 is 7-Zip's, as Python asks it.

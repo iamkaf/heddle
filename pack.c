@@ -395,16 +395,33 @@ static void encode(buf *data, const uint8_t *ops, const buf *tokens)
     free(keys);
 }
 
-/* ---- LZMA: raw LZMA1 with an end marker, one encoder setting ---- */
+/* ---- LZMA: raw LZMA1 with an end marker ---- */
 
-/* An 8 MiB window (the readers'), BT3, depth 256, nice length 64: the
-   setting that packed the README's game core smallest with this encoder. */
+/* How the encoder looks for matches, in liblzma's terms (its
+   lzma_options_lzma and numbers): the window, the match finder (its hash
+   bytes, plus 0x10 for a binary tree), how deep it looks (0: liblzma's
+   default for the finder), the nice length and the mode. lc/lp/pb are
+   each stream's own. A member's window is at most the readers' 8 MiB
+   (FORMAT.md); an embedder's own streams may take any. */
+enum { MF_HC3 = 0x03, MF_HC4 = 0x04, MF_BT2 = 0x12, MF_BT3 = 0x13, MF_BT4 = 0x14 };
+enum { MODE_FAST = 1, MODE_NORMAL = 2 };
+typedef struct {
+    uint32_t dict_size, nice_len, depth;
+    unsigned mf, mode;
+} setting;
+
+/* A member's setting unless told otherwise: an 8 MiB window, BT3, depth
+   256, nice length 64, which packed the README's game core smallest with
+   this encoder. */
+static const setting MEMBER = { 1u << 23, 64, 256, MF_BT3, MODE_NORMAL };
+
 #ifdef HEDDLE_LIBLZMA
-static void compress(buf *out, const uint8_t *in, size_t n, unsigned lc, unsigned lp, unsigned pb)
+static void compress(buf *out, const uint8_t *in, size_t n, const setting *s, unsigned lc, unsigned lp, unsigned pb)
 {
     lzma_options_lzma opt;
     lzma_lzma_preset(&opt, 9 | LZMA_PRESET_EXTREME);
-    opt.dict_size = 1u << 23, opt.mf = LZMA_MF_BT3, opt.depth = 256, opt.nice_len = 64;
+    opt.dict_size = s->dict_size, opt.mf = (lzma_match_finder)s->mf, opt.depth = s->depth;
+    opt.nice_len = s->nice_len, opt.mode = (lzma_mode)s->mode;
     opt.lc = lc, opt.lp = lp, opt.pb = pb;
     lzma_filter filters[] = { { LZMA_FILTER_LZMA1, &opt }, { LZMA_VLI_UNKNOWN, NULL } };
     size_t pos = 0, room = lzma_stream_buffer_bound(n);  /* .xz's bound: raw LZMA1 of random bytes takes more */
@@ -450,13 +467,18 @@ static void *alloc(void *p, size_t n) { (void)p; return malloc(n); }
 static void release(void *p, void *q) { (void)p; free(q); }
 static ISzAlloc heap = { alloc, release };
 
-static void compress(buf *out, const uint8_t *in, size_t n, unsigned lc, unsigned lp, unsigned pb)
+/* The SDK's names for the setting. Its own default depth is not
+   liblzma's, so 0 is given as liblzma's. */
+static void compress(buf *out, const uint8_t *in, size_t n, const setting *s, unsigned lc, unsigned lp, unsigned pb)
 {
     CLzmaEncProps props;
+    unsigned tree = s->mf >> 4 & 1;
     LzmaEncProps_Init(&props);
-    props.level = 9, props.dictSize = 1u << 23, props.algo = 1, props.btMode = 1;
-    props.numHashBytes = 3, props.mc = 256, props.fb = 64, props.numThreads = 1;
-    props.lc = (int)lc, props.lp = (int)lp, props.pb = (int)pb, props.writeEndMark = 1;
+    props.level = 9, props.dictSize = s->dict_size, props.algo = s->mode == MODE_NORMAL;
+    props.btMode = (int)tree, props.numHashBytes = (int)(s->mf & 15), props.fb = (int)s->nice_len;
+    props.mc = s->depth ? s->depth : tree ? 16 + s->nice_len / 2 : 4 + s->nice_len / 4;
+    props.numThreads = 1, props.writeEndMark = 1;
+    props.lc = (int)lc, props.lp = (int)lp, props.pb = (int)pb;
     reader r = { { read_some }, in, n };
     writer w = { { write_some }, out };
     CLzmaEncHandle e = LzmaEnc_Create(&heap);
@@ -492,7 +514,8 @@ static const uint8_t GROUPS[4][4] = { { 9, 0, 0, 2 }, { 18, 1, 2, 2 }, { 19, 3, 
 
 /* The blocks of fields into payload, or 0 when one is over the limit. *xor
    says whether the JCC stream's XOR made its block smaller. */
-static int grouped(buf *payload, const buf *fields, size_t n, const uint8_t *ops, const buf *tokens, int *xor)
+static int grouped(buf *payload, const buf *fields, size_t n, const uint8_t *ops, const buf *tokens,
+                   const setting *s, int *xor)
 {
     const uint8_t *f = fields->b;
     size_t head = 4 * (NS + 2), offset[NS + 2], start = 0;
@@ -509,7 +532,7 @@ static int grouped(buf *payload, const buf *fields, size_t n, const uint8_t *ops
         size_t end = offset[stop];
         unsigned props = (pb * 5 + lp) * 9 + lc;
         if (start < end) {
-            compress(&block, f + start, end - start, lc, lp, pb);
+            compress(&block, f + start, end - start, s, lc, lp, pb);
             size_t jcc = offset[JCC_AT];
             if (start <= jcc && jcc < end && offset[JCC_AT + 1] > jcc) {
                 xored.n = 0;           /* each u32 XORed with the one before */
@@ -520,7 +543,7 @@ static int grouped(buf *payload, const buf *fields, size_t n, const uint8_t *ops
                     store4(xored.b + p, v ^ prev);
                     prev = v;
                 }
-                compress(&other, xored.b, xored.n, lc, lp, pb);
+                compress(&other, xored.b, xored.n, s, lc, lp, pb);
                 if (other.n < block.n) {
                     buf t = block;
                     block = other, other = t, *xor = 1;
@@ -530,7 +553,7 @@ static int grouped(buf *payload, const buf *fields, size_t n, const uint8_t *ops
                 encode(&dict, ops, tokens);
                 if (dict.n && dict.n <= n) {
                     other.n = 0;
-                    compress(&other, dict.b, dict.n, lc, lp, pb);
+                    compress(&other, dict.b, dict.n, s, lc, lp, pb);
                     if (4 + other.n < block.n) {
                         block.n = 0;
                         put4(&block, (uint32_t)dict.n);
@@ -552,7 +575,7 @@ static int grouped(buf *payload, const buf *fields, size_t n, const uint8_t *ops
     return 1;
 }
 
-static void member(buf *out, const buf *fields, size_t n, const uint8_t *ops, const buf *tokens)
+static void member(buf *out, const buf *fields, size_t n, const uint8_t *ops, const buf *tokens, const setting *s)
 {
     buf payload = { 0 }, blocks = { 0 };
     const char *magic = "HDS2";
@@ -560,9 +583,9 @@ static void member(buf *out, const buf *fields, size_t n, const uint8_t *ops, co
 
     if (n > 0xFFFFFF00u || fields->n > LIMIT)
         die("an image is at most 0xffffff00 bytes");
-    compress(&payload, fields->b, fields->n, 3, 0, 2);
+    compress(&payload, fields->b, fields->n, s, 3, 0, 2);
     if (fields->n >= 1024                /* small members cannot recover the block headers */
-        && grouped(&blocks, fields, n, ops, tokens, &xor) && blocks.n < payload.n) {
+        && grouped(&blocks, fields, n, ops, tokens, s, &xor) && blocks.n < payload.n) {
         buf t = payload;
         payload = blocks, blocks = t;
         magic = xor ? "HDX2" : "HDB2";
@@ -579,11 +602,11 @@ static void member(buf *out, const buf *fields, size_t n, const uint8_t *ops, co
 }
 
 /* The member of mem, read back by the C reader before it is given. */
-static void pack(buf *out, const uint8_t *mem, size_t n, size_t lo, size_t hi)
+static void pack(buf *out, const uint8_t *mem, size_t n, size_t lo, size_t hi, const setting *s)
 {
     buf fields = { 0 }, tokens = { 0 };
     split(&fields, mem, n, lo, hi, &tokens);
-    member(out, &fields, n, st[OP].b, &tokens);
+    member(out, &fields, n, st[OP].b, &tokens, s);
     uint8_t *image = malloc(n + 1), *scratch = malloc(fields.n);
     if (!image || !scratch)
         die("out of memory");
@@ -763,7 +786,7 @@ static long long bcj2(const uint8_t *d, size_t n)
     return packed;
 }
 
-static size_t lzma_size(const uint8_t *d, size_t n, int x86)
+static size_t lzma_size(const uint8_t *d, size_t n, int x86, const setting *s)
 {
     buf in = { 0 }, out = { 0 };
     put(&in, d, n);
@@ -772,7 +795,7 @@ static size_t lzma_size(const uint8_t *d, size_t n, int x86)
         x86_Convert_Init(state);
         x86_Convert(in.b, n, 0, &state, 1);
     }
-    compress(&out, in.b, n, 3, 0, 2);
+    compress(&out, in.b, n, s, 3, 0, 2);
     free(in.b), free(out.b);
     return out.n;
 }
@@ -781,10 +804,12 @@ static size_t lzma_size(const uint8_t *d, size_t n, int x86)
 
 static void usage(void)
 {
-    fputs("usage: heddle pack INPUT OUTPUT [--code LO HI]\n"
+    fputs("usage: heddle pack INPUT OUTPUT [--code LO HI] [SETTING]\n"
           "       heddle unpack INPUT OUTPUT\n"
           "       heddle fields INPUT OUTPUT [--code LO HI]\n"
-          "       heddle compare INPUT [--code LO HI]\n", stderr);
+          "       heddle compare INPUT [--code LO HI] [SETTING]\n"
+          "SETTING: --dict-size N (at most 8 MiB), --nice-len N, --depth N,\n"
+          "         --mf hc3|hc4|bt2|bt3|bt4, --mode fast|normal\n", stderr);
     exit(2);
 }
 
@@ -814,11 +839,48 @@ static uint64_t number(const char *s)
     return v;
 }
 
+/* The setting's option name, with its value: 1 if name is one of them. A
+   member's window is at most the readers' 8 MiB. */
+static int option(setting *s, const char *name, const char *value)
+{
+    static const char *const finders[] = { "hc3", "hc4", "bt2", "bt3", "bt4" };
+    static const unsigned mfs[] = { MF_HC3, MF_HC4, MF_BT2, MF_BT3, MF_BT4 };
+    uint64_t v;
+    int k = 0;
+
+    if (!strcmp(name, "--mf")) {
+        while (k < 5 && strcmp(value, finders[k]))
+            k++;
+        if (k == 5)
+            usage();
+        s->mf = mfs[k];
+    } else if (!strcmp(name, "--mode")) {
+        if (strcmp(value, "fast") && strcmp(value, "normal"))
+            usage();
+        s->mode = strcmp(value, "fast") ? MODE_NORMAL : MODE_FAST;
+    } else if (!strcmp(name, "--dict-size")) {
+        if ((v = number(value)) < 4096 || v > 1u << 23)
+            usage();
+        s->dict_size = (uint32_t)v;
+    } else if (!strcmp(name, "--nice-len")) {
+        if ((v = number(value)) < 2 || v > 273)
+            usage();
+        s->nice_len = (uint32_t)v;
+    } else if (!strcmp(name, "--depth")) {
+        if ((v = number(value)) > UINT32_MAX)
+            usage();
+        s->depth = (uint32_t)v;
+    } else
+        return 0;
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     const char *cmd = argc > 1 ? argv[1] : "", *path[2] = { 0 };
     int paths = 0, bounded = 0, want;
     uint64_t lo = 0, hi = 0;
+    setting s = MEMBER;
 
     want = !strcmp(cmd, "compare") ? 1
          : !strcmp(cmd, "pack") || !strcmp(cmd, "unpack") || !strcmp(cmd, "fields") ? 2 : 0;
@@ -827,6 +889,9 @@ int main(int argc, char **argv)
     for (int i = 2; i < argc; i++)
         if (!strcmp(argv[i], "--code") && strcmp(cmd, "unpack") && i + 2 < argc && !bounded)
             lo = number(argv[i + 1]), hi = number(argv[i + 2]), i += 2, bounded = 1;
+        else if ((!strcmp(cmd, "pack") || !strcmp(cmd, "compare")) && i + 1 < argc
+                 && option(&s, argv[i], argv[i + 1]))
+            i++;
         else if (argv[i][0] == '-' && argv[i][1])
             usage();
         else if (paths < want)
@@ -868,13 +933,13 @@ int main(int argc, char **argv)
         free(in.b), free(out.b);
         return 0;
     }
-    pack(&out, in.b, in.n, l, h);
+    pack(&out, in.b, in.n, l, h, &s);
     if (!strcmp(cmd, "pack"))
         spill(path[1], out.b, out.n);
     else {
         long long seven = bcj2(in.b, in.n);
         printf("input\tLZMA\tx86 BCJ\tBCJ2\theddle\n%llu\t%llu\t%llu\t", (unsigned long long)in.n,
-               (unsigned long long)lzma_size(in.b, in.n, 0), (unsigned long long)lzma_size(in.b, in.n, 1));
+               (unsigned long long)lzma_size(in.b, in.n, 0, &s), (unsigned long long)lzma_size(in.b, in.n, 1, &s));
         if (seven < 0)
             printf("n/a");
         else
