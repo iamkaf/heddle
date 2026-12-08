@@ -407,10 +407,13 @@ static void compress(buf *out, const uint8_t *in, size_t n, unsigned lc, unsigne
     opt.dict_size = 1u << 23, opt.mf = LZMA_MF_BT3, opt.depth = 256, opt.nice_len = 64;
     opt.lc = lc, opt.lp = lp, opt.pb = pb;
     lzma_filter filters[] = { { LZMA_FILTER_LZMA1, &opt }, { LZMA_VLI_UNKNOWN, NULL } };
-    size_t pos = 0, bound = lzma_stream_buffer_bound(n);
+    size_t pos = 0, room = lzma_stream_buffer_bound(n);  /* .xz's bound: raw LZMA1 of random bytes takes more */
+    lzma_ret r;
     out->n = 0;
-    grow(out, bound);
-    if (lzma_raw_buffer_encode(filters, NULL, in, n, out->b, &pos, bound) != LZMA_OK)
+    grow(out, room);
+    while ((r = lzma_raw_buffer_encode(filters, NULL, in, n, out->b, &pos, out->cap)) == LZMA_BUF_ERROR)
+        pos = 0, grow(out, out->cap + room);
+    if (r != LZMA_OK)
         die("liblzma failed");
     out->n = pos;
 }
