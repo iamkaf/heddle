@@ -75,10 +75,10 @@ for name in sys.argv[1:] or ["/usr/bin/true", "/usr/bin/ls", "/usr/bin/sed", "/u
 # carry are refused before anything is written.
 small = split.split(bytes(range(256)), 3, 250)
 for profile in (heddle.LZMA, heddle.CORE_LZMA, dict(id=lzma.FILTER_LZMA1, preset=3),
-                dict(heddle.CORE_LZMA, lc=3, lp=0, pb=2), dict(heddle.LZMA, dict_size=1 << 23)):
+                dict(heddle.CORE_LZMA, lc=3, lp=0, pb=2), dict(heddle.LZMA, dict_size=heddle.WINDOW)):
     assert heddle.unpack(heddle.member(small, 256, profile)) == bytes(range(256))
 for profile, reason in ((dict(heddle.LZMA, lc=4), "lc/lp/pb"), (dict(heddle.LZMA, lp=1, lc=2), "lc/lp/pb"),
-                        (dict(heddle.LZMA, pb=0), "lc/lp/pb"), (dict(heddle.LZMA, dict_size=(1 << 23) + 1), "8 MiB"),
+                        (dict(heddle.LZMA, pb=0), "lc/lp/pb"), (dict(heddle.LZMA, dict_size=heddle.WINDOW + 1), "8 MiB"),
                         (dict(id=lzma.FILTER_LZMA1, preset=9), "8 MiB"), (dict(heddle.LZMA, id=lzma.FILTER_LZMA2), "LZMA1")):
     try:
         heddle.member(small, 256, profile)
@@ -221,7 +221,7 @@ for d, ok in ((83 + len(image), True), (84 + len(image), False)):
     e.end()
     grown = image + fields0[-d - 1:][:2]
     agree(solid(e.finish(), grown), grown if ok else None)
-window = 1 << 23
+window = heddle.WINDOW
 for d, ok in ((window - 1, True), (window, False)):
     e = lzma1.Encoder()                 # the 8 MiB window
     e.literal(0)

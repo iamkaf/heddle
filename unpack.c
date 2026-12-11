@@ -1,15 +1,16 @@
 /* Raw LZMA1 with an end marker, as Python's lzma module writes it with
    FORMAT_RAW. A solid stream uses lc=3, lp=0, pb=2; a block may use any
-   lc + lp <= 3 and pb <= 4. The decoder includes only <stdint.h>, calls
-   no other code and uses integer math, so a small stub can embed it.
+   lc + lp <= 3 and pb <= 4. The decoder includes only heddle.h, for
+   <stdint.h> and the window, calls no other code and uses integer math,
+   so a small stub can embed it.
 
    heddle_unpack(src, n, dst, size) writes exactly size bytes to dst and
    returns 0, or non-zero if the stream is damaged. With HEDDLE_CHECKED, a
    stream is accepted only when it is whole, by the same rule liblzma
    applies (FORMAT.md): its first byte is 0, it makes exactly size bytes,
-   every distance is inside both the output so far and an 8 MiB window, an
-   end marker follows, the range coder's code is then 0, and that ends its
-   n bytes.
+   every distance is inside both the output so far and the 8 MiB window
+   (HEDDLE_WINDOW_BITS), an end marker follows, the range coder's code is
+   then 0, and that ends its n bytes.
 
    Whatever the input, it never reads past src[n - 1] or writes past
    dst[size - 1]. Input past the end reads as zeros, every match distance is
@@ -18,7 +19,7 @@
    16 KB of probabilities are static, since a stack that large would need a
    stack probe. */
 
-#include <stdint.h>
+#include "heddle.h"
 /* MSVC, for the packer: its own words for the same. Clang for Windows
    says _MSC_VER too, and has the originals. */
 #if defined _MSC_VER && !defined __clang__
@@ -210,7 +211,7 @@ static int expand(const uint8_t *src, uint32_t n, uint8_t *dst, uint32_t size,
                 }
                 d = base;
             }
-            if (d >= out || d >> 23) {  /* before the start or the window */
+            if (d >= out || d >> HEDDLE_WINDOW_BITS) {  /* before the start or the window */
 #ifdef HEDDLE_CHECKED
                 if (d == ~0u && out == size)
                     break;     /* the end marker */

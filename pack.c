@@ -404,8 +404,9 @@ static void encode(buf *data, const uint8_t *ops, const buf *tokens)
    lzma_options_lzma and numbers): the window, the match finder (its hash
    bytes, plus 0x10 for a binary tree), how deep it looks (0: liblzma's
    default for the finder), the nice length and the mode. lc/lp/pb are
-   each stream's own. A member's window is at most the readers' 8 MiB
-   (FORMAT.md); an embedder's own streams may take any. */
+   each stream's own. Every stream's window is at most the readers' 8 MiB
+   (HEDDLE_WINDOW_BITS, FORMAT.md), an embedder's own streams too, since
+   heddle_unpack is what reads them: compress() keeps it there. */
 enum { MF_HC3 = 0x03, MF_HC4 = 0x04, MF_BT2 = 0x12, MF_BT3 = 0x13, MF_BT4 = 0x14 };
 enum { MODE_FAST = 1, MODE_NORMAL = 2 };
 typedef struct {
@@ -416,14 +417,23 @@ typedef struct {
 /* A member's setting unless told otherwise: an 8 MiB window, BT3, depth
    256, nice length 64, which packed the README's game core smallest with
    this encoder. */
-static const setting MEMBER = { 1u << 23, 64, 256, MF_BT3, MODE_NORMAL };
+static const setting MEMBER = { 1u << HEDDLE_WINDOW_BITS, 64, 256, MF_BT3, MODE_NORMAL };
+
+/* The window a stream is written with: the setting's, but never past the
+   readers' (HEDDLE_WINDOW_BITS), whatever an embedder's setting asks, so
+   every stream this encoder writes is one heddle_unpack takes. A larger
+   window would let a match reach further back than any reader looks. */
+static uint32_t window(const setting *s)
+{
+    return s->dict_size < 1u << HEDDLE_WINDOW_BITS ? s->dict_size : 1u << HEDDLE_WINDOW_BITS;
+}
 
 #ifdef HEDDLE_LIBLZMA
 static void compress(buf *out, const uint8_t *in, size_t n, const setting *s, unsigned lc, unsigned lp, unsigned pb)
 {
     lzma_options_lzma opt;
     lzma_lzma_preset(&opt, 9 | LZMA_PRESET_EXTREME);
-    opt.dict_size = s->dict_size, opt.mf = (lzma_match_finder)s->mf, opt.depth = s->depth;
+    opt.dict_size = window(s), opt.mf = (lzma_match_finder)s->mf, opt.depth = s->depth;
     opt.nice_len = s->nice_len, opt.mode = (lzma_mode)s->mode;
     opt.lc = lc, opt.lp = lp, opt.pb = pb;
     lzma_filter filters[] = { { LZMA_FILTER_LZMA1, &opt }, { LZMA_VLI_UNKNOWN, NULL } };
@@ -473,13 +483,14 @@ static ISzAlloc heap = { alloc, release };
 /* The SDK's names for the setting. Its own default depth is not
    liblzma's, so 0 is given as liblzma's. A window larger than the input
    finds nothing more, and the SDK clears a hash table as large as the
-   window before it starts: so the window is cut to the input. */
+   window before it starts: so the window (window()) is cut to the input. */
 static void compress(buf *out, const uint8_t *in, size_t n, const setting *s, unsigned lc, unsigned lp, unsigned pb)
 {
     CLzmaEncProps props;
     unsigned tree = s->mf >> 4 & 1;
+    uint32_t d = window(s);
     LzmaEncProps_Init(&props);
-    props.level = 9, props.dictSize = s->dict_size < n ? s->dict_size : n < 4096 ? 4096 : (uint32_t)n;
+    props.level = 9, props.dictSize = d < n ? d : n < 4096 ? 4096 : (uint32_t)n;
     props.algo = s->mode == MODE_NORMAL;
     props.btMode = (int)tree, props.numHashBytes = (int)(s->mf & 15), props.fb = (int)s->nice_len;
     props.mc = s->depth ? s->depth : tree ? 16 + s->nice_len / 2 : 4 + s->nice_len / 4;
@@ -899,7 +910,7 @@ static uint64_t number(const char *s)
 }
 
 /* The setting's option name, with its value: 1 if name is one of them. A
-   member's window is at most the readers' 8 MiB. */
+   window past the readers' 8 MiB is refused, not cut. */
 static int option(setting *s, const char *name, const char *value)
 {
     static const char *const finders[] = { "hc3", "hc4", "bt2", "bt3", "bt4" };
@@ -918,7 +929,7 @@ static int option(setting *s, const char *name, const char *value)
             usage();
         s->mode = strcmp(value, "fast") ? MODE_NORMAL : MODE_FAST;
     } else if (!strcmp(name, "--dict-size")) {
-        if ((v = number(value)) < 4096 || v > 1u << 23)
+        if ((v = number(value)) < 4096 || v > 1u << HEDDLE_WINDOW_BITS)
             usage();
         s->dict_size = (uint32_t)v;
     } else if (!strcmp(name, "--nice-len")) {

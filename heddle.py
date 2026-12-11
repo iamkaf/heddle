@@ -14,7 +14,13 @@ from pathlib import Path
 import opcodes
 import split
 
-LZMA = dict(id=lzma.FILTER_LZMA1, dict_size=1 << 23, nice_len=96)
+# The readers' window, heddle.h's HEDDLE_WINDOW_BITS, read from there: no
+# stream may reach further back (FORMAT.md), so no profile's dict_size is
+# larger, and an embedder of heddle_unpack keeps its own streams inside it.
+WINDOW = 1 << int(re.search(r"#define HEDDLE_WINDOW_BITS (\d+)",
+                            (Path(__file__).resolve().parent / "heddle.h").read_text())[1])
+
+LZMA = dict(id=lzma.FILTER_LZMA1, dict_size=WINDOW, nice_len=96)
 
 
 # Encoder-only choices for a solid core image. The raw LZMA properties
@@ -157,7 +163,7 @@ def check_profile(profile):
     level = profile.get("preset", 6) & 0x1F
     if profile.get("id") != lzma.FILTER_LZMA1 or level > 9:
         raise ValueError("a profile is one LZMA1 filter")
-    if profile.get("dict_size", PRESET_DICT[level]) > 1 << 23:
+    if profile.get("dict_size", PRESET_DICT[level]) > WINDOW:
         raise ValueError("a profile's dict_size is at most 8 MiB, the readers' window")
     if (profile.get("lc", 3), profile.get("lp", 0), profile.get("pb", 2)) != (3, 0, 2):
         raise ValueError("a profile keeps lc/lp/pb 3/0/2, which the readers assume")

@@ -16,7 +16,7 @@ C = {
     "literal past the end": ("            if (out == size)\n                return 1;\n#endif\n            /* A literal.",
                              "#endif\n            /* A literal."),
     "rep past the end": ("if (out - 1 >= size - 1)", "if (!out)"),
-    "window": (" || d >> 23", ""),
+    "window": (" || d >> HEDDLE_WINDOW_BITS", ""),
     "end marker": ("if (d == ~0u && out == size)", "if (out == size)"),
     "match past the end": ("        if (l + 2 > size - out)\n            return 1;\n        for (l += 2; l--; out++)",
                            "        for (l += 2; l-- && out < size; out++)"),

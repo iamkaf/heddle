@@ -28,19 +28,24 @@ import opcodes
 import split
 
 # The C packer's one encoder setting, as a Python profile.
-PROFILE = dict(heddle.CORE_LZMA, dict_size=1 << 23)
+PROFILE = dict(heddle.CORE_LZMA, dict_size=heddle.WINDOW)
 
 cc = os.environ.get("CC", "cc")
 tmp = Path(tempfile.mkdtemp())
 atexit.register(shutil.rmtree, tmp)
 ours = [here / "pack.c", here / "unpack.c", here / "unsplit.c"]
 packers = {"sdk": tmp / "heddle"}
+# tests/window.c: pack.c's compress() as an embedder calls it, each build.
+window = [here / "tests" / "window.c", *ours[1:]]
+windows = {"sdk": tmp / "window"}
 if Path(cc).stem.lower() == "cl":
     flags = [cc, "/nologo", "/std:c11", "/O1", "/Zi", "/fsanitize=address", "/D_7ZIP_ST", f"/Fo{tmp}\\",
              f"/Fd{tmp}\\"]
     objects = [tmp / (source + ".obj") for source in ("LzmaEnc", "LzFind", "Bra86")]
     subprocess.run([*flags, "/c", *(here / "lzma" / (o.stem + ".c") for o in objects)], check=True)
     subprocess.run([*flags, "/W4", "/WX", "/DHEDDLE_CHECKED", *ours, *objects, f"/Fe{packers['sdk']}"],
+                   check=True)
+    subprocess.run([*flags, "/W4", "/WX", "/DHEDDLE_CHECKED", *window, *objects, f"/Fe{windows['sdk']}"],
                    check=True)
 else:
     flags = [cc, "-std=c11", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
@@ -52,11 +57,15 @@ else:
     for source in ("LzmaEnc.c", "LzFind.c", "Bra86.c"):
         objects.append(tmp / (source + ".o"))
         subprocess.run([*sdk, "-D_7ZIP_ST", "-c", here / "lzma" / source, "-o", objects[-1]], check=True)
-    ours = [*flags, "-Wall", "-Wextra", "-Werror", "-DHEDDLE_CHECKED", *ours]
-    subprocess.run([*ours, "-D_7ZIP_ST", *objects, "-o", packers["sdk"]], check=True)
-    if subprocess.run([*ours, "-DHEDDLE_LIBLZMA", objects[2], "-llzma", "-o", tmp / "heddle-xz"],
+    strict = [*flags, "-Wall", "-Wextra", "-Werror", "-DHEDDLE_CHECKED"]
+    subprocess.run([*strict, *ours, "-D_7ZIP_ST", *objects, "-o", packers["sdk"]], check=True)
+    subprocess.run([*strict, *window, "-D_7ZIP_ST", *objects, "-o", windows["sdk"]], check=True)
+    if subprocess.run([*strict, *ours, "-DHEDDLE_LIBLZMA", objects[2], "-llzma", "-o", tmp / "heddle-xz"],
                       capture_output=True).returncode == 0:
         packers["liblzma"] = tmp / "heddle-xz"
+        subprocess.run([*strict, *window, "-DHEDDLE_LIBLZMA", objects[2], "-llzma", "-o", tmp / "window-xz"],
+                       check=True)
+        windows["liblzma"] = tmp / "window-xz"
 if "liblzma" not in packers:
     print("liblzma: not built here, so its build is not tested")
 
@@ -226,7 +235,12 @@ for packer in packers:
             assert member == heddle.pack(far, (0, 0), profile), f"{options}: not Python's member"
         if options[:2] == ["--dict-size", 1 << 16]:
             assert len(member) > len(whole) + 60000, "the window is not the one given"
-for options in (["--dict-size", (1 << 23) + 1], ["--dict-size", 4095], ["--nice-len", 274], ["--mf", "bt5"],
+# An embedder's stream asking for a window past the readers' (64 MiB) is
+# written inside it all the same, by each build, and heddle_unpack reads it.
+for build, exe in windows.items():
+    r = subprocess.run([exe], capture_output=True)
+    assert not r.returncode, f"{build}: {r.stderr.decode()}"
+for options in (["--dict-size", heddle.WINDOW + 1], ["--dict-size", 4095], ["--nice-len", 274], ["--mf", "bt5"],
                 ["--mode", "ultra"], ["--depth", 1 << 32]):
     assert run("sdk", "pack", tmp / "image", tmp / "member", *options, ok=False).returncode == 2, options
 for cmd in (["fields", tmp / "image", tmp / "out"], ["unpack", tmp / "member", tmp / "out"]):

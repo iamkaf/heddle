@@ -2,6 +2,13 @@
 #define HEDDLE_H
 #include <stdint.h>
 
+/* The readers' window: every LZMA stream, a member's or one given to
+   heddle_unpack, is decoded with each match distance below
+   1 << HEDDLE_WINDOW_BITS (8 MiB), and a stream reaching further back is
+   refused. Heddle's packers keep every stream they write inside it, and
+   heddle.py reads the number from here, so the two sides cannot drift. */
+#define HEDDLE_WINDOW_BITS 23
+
 /* Compile unpack.c and unsplit.c with -DHEDDLE_CHECKED. Little-endian host.
    A member starts with a four-byte tag (HDS2, HDB2, HDX2, or version 1's
    HDL1; FORMAT.md), then little-endian u32 output and scratch sizes and
