@@ -25,6 +25,7 @@ enum Field {
 }
 use Field::*;
 
+pub(crate) const JCC: usize = Jcc as usize;
 pub(crate) const OP: usize = Op as usize;
 const STREAMS: usize = OP + 1;
 const HEADER: usize = 4 * (STREAMS + 2);

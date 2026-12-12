@@ -1,5 +1,6 @@
 //! Heddle version 2 encoder for x86-64 programs. See FORMAT.md.
 
+mod blocks;
 mod executable;
 mod native;
 mod opcodes;
@@ -94,12 +95,12 @@ pub fn pack(
     let fields = split(image, code)?;
     let need =
         u32::try_from(fields.bytes.len()).map_err(|_| "an image is at most 0xffffff00 bytes")?;
-    let payload = native::compress(&fields.bytes, 93, settings)?;
+    let (magic, payload) = blocks::payload(&fields, image.len(), settings)?;
     if payload.len() > u32::MAX as usize - 16 {
         return Err("a member is at most 4 GiB - 1 bytes, the C reader's limit");
     }
     let mut member = Vec::with_capacity(16 + payload.len());
-    member.extend(b"HDS2");
+    member.extend(magic);
     member.extend((image.len() as u32).to_le_bytes());
     member.extend(need.to_le_bytes());
     member.extend(crc32(&member, &payload).to_le_bytes());
