@@ -345,7 +345,7 @@ static size_t combine(uint32_t *offset, const uint32_t *id, size_t count)
     for (size_t i = 0; i < count; i++) {
         if (i && id[i] != UINT32_MAX) {
             const form *f = &forms[id[i]];
-            if (f->matches >= 100 && f->matches >= f->count - f->count / 4
+            if (f->matches >= 16 && f->matches >= f->count - f->count / 4
                 && id[i - 1] == id[f->first - 1] && offset[i + 1] - offset[kept - 1] <= 7)
                 continue;
         }
@@ -464,10 +464,14 @@ static void encode(buf *data, const uint8_t *ops, const buf *tokens)
     for (size_t i = 0; i <= count; i++)
         offset[i] = load4(tokens->b + 4 * i);
     size_t nforms = index_forms(ops, offset, count, id, slot, slots);
-    size_t combined = combine(offset, id, count);
-    if (combined < count) {
-        count = combined;
-        nforms = index_forms(ops, offset, count, id, slot, slots);
+    /* Pair forms only for large tables, where long-tag prefixes
+       occupy at least one whole literal context. */
+    if (nforms > 32 * 255) {
+        size_t combined = combine(offset, id, count);
+        if (combined < count) {
+            count = combined;
+            nforms = index_forms(ops, offset, count, id, slot, slots);
+        }
     }
     for (size_t i = 0; i < nforms; i++)
         rank[i] = (uint32_t)i;

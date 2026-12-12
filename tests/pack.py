@@ -175,9 +175,17 @@ check("forms", ops, (0, len(ops)))
 # different predecessor must still leave the second form on its own.
 chain = [bytes([b]) for b in range(0x50, 0x58)]
 paired = chain * 120 + [b"\x90", chain[1]] * 20
-assert opcodes.combine(paired) == [b"".join(chain[:7]), chain[7]] * 120 + paired[-40:]
+paired += forms[:9000]
 image = b"".join(paired)
-check("pairs", image, (0, len(image)))
+table = opcodes.encode(paired)
+# Four short tags for the chain, its last byte, NOP and the unpaired
+# form. Of the 9,000 other forms, 187 still get a short tag.
+rows, = struct.unpack_from("<H", table)
+assert rows == 64 * 255 + 1
+assert len(table) == 2 + 8 * rows + 2 * 120 + 2 * 20 + 2 * 9000 - 187
+assert opcodes.decode(table, len(image)) == image
+for exe in packers.values():
+    assert split.fields(exe, image, 0, len(image))[1] == table
 
 # A PE the packers find .text in, holding real code, and malformed headers
 # both refuse with the same words.

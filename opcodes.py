@@ -3,18 +3,17 @@ from collections import Counter
 import struct
 
 
-def combine(tokens):
+def combine(tokens, counts):
     """Use one tag for forms that nearly always occur together. Test
     just the predecessor at first sight, so we count one pair per form."""
     before = {}
     matches = Counter()
-    counts = Counter(tokens)
     prev = None
     for t in tokens:
-        if counts[t] >= 100 and before.setdefault(t, prev) == prev and prev is not None:
+        if counts[t] >= 16 and before.setdefault(t, prev) == prev and prev is not None:
             matches[t] += 1
         prev = t
-    pairs = {t: before[t] for t, n in matches.items() if n >= 100 and 4 * n >= 3 * counts[t]}
+    pairs = {t: before[t] for t, n in matches.items() if n >= 16 and 4 * n >= 3 * counts[t]}
     if not pairs:
         return tokens
     out = []
@@ -82,8 +81,12 @@ def cluster(forms, tokens, short):
 
 
 def encode(tokens, cap=65025):
-    tokens = combine(tokens)
     counts = Counter(t for t in tokens if len(t) <= 7)
+    # Pairing pays off in large dictionaries, where long tags occupy
+    # at least one whole literal context (32 prefixes).
+    if len(counts) > 32 * 255:
+        tokens = combine(tokens, counts)
+        counts = Counter(t for t in tokens if len(t) <= 7)
     # Once a table pays for itself, a long tag can be cheaper than
     # escaping even a single occurrence as a literal.
     if cap <= 0 or max(counts.values(), default=0) < 2:
