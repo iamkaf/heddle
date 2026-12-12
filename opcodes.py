@@ -3,11 +3,13 @@ from collections import Counter
 import struct
 
 
-def encode(tokens, cap=8160):
+def encode(tokens, cap=65025):
     counts = Counter(t for t in tokens if len(t) <= 7)
-    forms = [t for t, freq in counts.most_common(cap) if freq >= 2]
-    if not forms:
+    # Once a table pays for itself, a long tag can be cheaper than
+    # escaping even a single occurrence as a literal.
+    if cap <= 0 or max(counts.values(), default=0) < 2:
         return b""
+    forms = [t for t, _ in counts.most_common(min(cap, 65025))]
     count = len(forms)
     short = 255 - (count - 1) // 255
     def by_length(form):

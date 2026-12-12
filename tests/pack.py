@@ -149,16 +149,25 @@ for n in range(64):
 check("prefixes", bytes([0x66]) * 4096, (0, 4096))
 check("bytes", bytes(range(256)), (3, 250))
 
-# More forms than the dictionary holds, with ties, long enough that the
+# Many forms with ties, repeated often enough that the
 # dictionary block is chosen: three prefixes, REX, a two-byte opcode with a
 # ModRM byte and no operand, and a register ModRM, each two to four times.
 TWO = [b for b in range(256) if split.TWO[b] == 8 and b not in (0x38, 0x3A)]
 forms = [bytes([0x66, 0x67, 0x2E, 0x40 + i % 16, 0x0F, TWO[i // 16 % len(TWO)], 0xC0 + i // 16 // len(TWO)])
-         for i in range(9000)]
-assert len(set(forms)) == 9000
-ops = [f for i, f in enumerate(forms) for _ in range(2 + i % 3)]
+         for i in range(65025 + 100)]
+assert len(set(forms)) == len(forms)
+# A repeat makes a dictionary, even for the forms seen only once. The
+# last hundred fall past the wire limit and need several literal spans.
+full = forms + [forms[0]]
+image = b"".join(full)
+table = opcodes.encode(full)
+assert struct.unpack_from("<H", table)[0] == 65025
+assert opcodes.decode(table, len(image)) == image
+for exe in packers.values():
+    assert split.fields(exe, image, 0, len(image))[1] == table
+ops = [f for i, f in enumerate(forms[:9000]) for _ in range(2 + i % 3)]
 rng.shuffle(ops)
-once = b"".join(b"\x3e" + f[1:] for f in forms[:100])   # 700 bytes of literals in a row
+once = b"".join(b"\x3e" + f for f in forms[:100])   # eight-byte forms must be literals
 ops = b"".join(ops[:5000]) + once + b"".join(ops[5000:])
 check("forms", ops, (0, len(ops)))
 

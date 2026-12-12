@@ -305,9 +305,9 @@ static void literals(buf *data, buf *pending)
     pending->n = 0;
 }
 
-/* The forms seen at least twice, the 8,160 most common at most, as a table
-   of rows, then a tag for each instruction whose form has a row and the
-   others' bytes as literals. Empty when no form repeats. */
+/* Even a form seen once can cost less as a long tag than as a literal.
+   Keep up to the format's 65,025 rows, most common first. Empty when
+   no form repeats. */
 static void encode(buf *data, const uint8_t *ops, const buf *tokens)
 {
     size_t count = tokens->n / 4 - 1, slots = 1, nforms = 0;
@@ -346,10 +346,8 @@ static void encode(buf *data, const uint8_t *ops, const buf *tokens)
         forms[slot[h]].count++;
     }
     qsort(rank, nforms, sizeof *rank, by_count);
-    size_t rows = 0;
-    while (rows < nforms && rows < 8160 && forms[rank[rows]].count >= 2)
-        rows++;
-    if (rows) {
+    size_t rows = nforms < 65025 ? nforms : 65025;
+    if (rows && forms[rank[0]].count >= 2) {
         size_t s = 255 - (rows - 1) / 255;
         size_t shorts = s < rows ? s : rows;
         qsort(rank, shorts, sizeof *rank, by_length);
