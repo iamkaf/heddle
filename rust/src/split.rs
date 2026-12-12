@@ -25,6 +25,7 @@ enum Field {
 }
 use Field::*;
 
+pub(crate) const I32_START: usize = I32 as usize;
 pub(crate) const JCC: usize = Jcc as usize;
 pub(crate) const OP: usize = Op as usize;
 const STREAMS: usize = OP + 1;
@@ -35,12 +36,33 @@ pub struct Fields {
     pub(crate) bytes: Vec<u8>,
     pub(crate) offsets: [usize; STREAMS + 2],
     pub(crate) tokens: Vec<u32>,
+    // Positions of 16-bit operands among the otherwise 32-bit I32 and
+    // IMR values. A dictionary may span both streams.
+    narrow: [Vec<u32>; 2],
 }
 
 impl Fields {
     /// The 21 header words, the 19 streams and the unfiltered data.
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    // Token boundaries for a joint dictionary, with I64 values split
+    // in half since a row holds at most seven bytes.
+    pub(crate) fn immediate_offsets(&self) -> Vec<u32> {
+        let base = self.offsets[I32_START];
+        let mut offsets = Vec::new();
+        let mut pos = 0;
+        for (i, narrow) in self.narrow.iter().enumerate() {
+            let start = self.offsets[I32_START + i] - base;
+            for &at in narrow {
+                let at = start as u32 + at;
+                offsets.extend((pos..=at).step_by(4));
+                pos = at + 2;
+            }
+        }
+        offsets.extend((pos..=(self.offsets[JCC] - base) as u32).step_by(4));
+        offsets
     }
 
     /// Each instruction's prefixes, opcode and ModRM byte, in input order.
@@ -177,10 +199,14 @@ pub fn split(image: &[u8], code: Range<usize>) -> Result<Fields, &'static str> {
     }
     let mut streams: [Vec<u8>; STREAMS] = Default::default();
     let mut tokens = vec![0];
+    let mut narrow: [Vec<u32>; 2] = Default::default();
     let mut pos = lo;
     while pos < hi {
         let relative = walk(|field, n| {
             let out = &mut streams[field as usize];
+            if n == 2 && matches!(field, I32 | Imr) {
+                narrow[field as usize - I32_START].push(out.len() as u32);
+            }
             let mut byte = 0;
             for _ in 0..n {
                 byte = if pos < hi { image[pos] } else { 0 };
@@ -220,6 +246,7 @@ pub fn split(image: &[u8], code: Range<usize>) -> Result<Fields, &'static str> {
         bytes,
         offsets,
         tokens,
+        narrow,
     })
 }
 
@@ -236,6 +263,19 @@ mod tests {
             &[0, 0, 0, 0, 1, 2, 0, 0, 0xe8, 0xe8, 9, 9]
         );
         assert_eq!(f.forms().collect::<Vec<_>>(), [&[0xe8], &[0xe8]]);
+    }
+
+    #[test]
+    fn mixed_immediate_widths_follow_field_order() {
+        let image = [
+            0x66, 0xb8, 1, 2, // IMR, 16 bits
+            0x68, 1, 2, 3, 4, // I32
+            0x66, 0x68, 1, 2, // I32, 16 bits
+            0x48, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8, // I64
+            0xb9, 1, 2, 3, 4, // IMR
+        ];
+        let fields = split(&image, 0..image.len()).unwrap();
+        assert_eq!(fields.immediate_offsets(), [0, 4, 6, 8, 12, 16, 20]);
     }
 
     #[test]

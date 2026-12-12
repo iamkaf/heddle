@@ -1,6 +1,6 @@
 use crate::native::compress;
 use crate::opcodes;
-use crate::split::{Fields, JCC, OP};
+use crate::split::{Fields, I32_START, JCC, OP};
 use crate::{MatchFinder, Mode, Settings};
 use std::sync::Mutex;
 use std::thread;
@@ -280,6 +280,19 @@ pub fn payload(
             let input = &fields.bytes[offsets[start]..offsets[stop]];
             for table in opcodes::words(input, width, size) {
                 dictionaries.push((start, stop, table));
+            }
+        }
+        // Immediate values overlap across instruction types. Respect
+        // operand-size overrides when pooling them in a single table.
+        let start = offsets[I32_START];
+        if (256..=1 << 20).contains(&(offsets[JCC] - start)) {
+            let ends = fields.immediate_offsets();
+            for stop in I32_START + 1..=JCC {
+                let bytes = &fields.bytes[start..offsets[stop]];
+                let n = ends.partition_point(|&at| at as usize <= bytes.len());
+                for table in opcodes::numeric_tables(bytes, &ends[..n], size) {
+                    dictionaries.push((I32_START, stop, table));
+                }
             }
         }
         for (start, stop, table) in &dictionaries {

@@ -215,7 +215,11 @@ pub(crate) fn words(bytes: &[u8], width: usize, limit: usize) -> Vec<Vec<u8>> {
     }
     let mut offsets: Vec<_> = (0..bytes.len() as u32).step_by(width).collect();
     offsets.push(bytes.len() as u32);
-    let (mut forms, ids) = index(bytes, &offsets);
+    numeric_tables(bytes, &offsets, limit)
+}
+
+pub(crate) fn numeric_tables(bytes: &[u8], offsets: &[u32], limit: usize) -> Vec<Vec<u8>> {
+    let (mut forms, ids) = index(bytes, offsets);
     let rows = forms.len();
     if rows > MAX_ROWS || rows == ids.len() {
         return Vec::new();
@@ -238,12 +242,18 @@ pub(crate) fn words(bytes: &[u8], width: usize, limit: usize) -> Vec<Vec<u8>> {
         if frequent > 0 {
             rank.select_nth_unstable_by_key(frequent, |&i| (Reverse(forms[i].count), i));
         }
-        let numeric =
-            |&i: &usize, &j: &usize| forms[i].bytes.iter().rev().cmp(forms[j].bytes.iter().rev());
+        // Group by width first so 16-bit overrides do not interrupt
+        // the runs of equal high bytes in a column of 32-bit values.
+        let numeric = |&i: &usize, &j: &usize| {
+            let (a, b) = (forms[i].bytes, forms[j].bytes);
+            a.len()
+                .cmp(&b.len())
+                .then_with(|| a.iter().rev().cmp(b.iter().rev()))
+        };
         rank[..frequent].sort_unstable_by(numeric);
         rank[frequent..].sort_unstable_by(numeric);
         assign(&mut forms, &rank);
-        let encoded = emit(bytes, &offsets, &forms, &ids, &rank, total);
+        let encoded = emit(bytes, offsets, &forms, &ids, &rank, total);
         if encoded.len() <= limit {
             tables.push(encoded);
         }
