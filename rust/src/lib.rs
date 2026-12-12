@@ -1,4 +1,29 @@
 //! Heddle version 2 encoder for x86-64 programs. See FORMAT.md.
+//!
+//! [`pack`] takes a whole image and an optional range of code bytes. Pass
+//! `None` to find the executable .text section in an ELF or PE file.
+//!
+//! ```
+//! use heddle::{pack, Settings};
+//!
+//! let image = [0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3];
+//! let member = pack(&image, Some(0..image.len()), &Settings::default())?;
+//! assert_eq!(&member[..4], b"HDS2");
+//! # Ok::<(), &'static str>(())
+//! ```
+//!
+//! Build with `cargo build --release` in this directory. The default uses
+//! the bundled LZMA SDK. Both builds need a C compiler and an archiver for
+//! the native compression interface and the checked reader.
+//!
+//! ```text
+//! target/release/heddle pack INPUT OUTPUT [--code LO HI]
+//! python3 parity.py --runs 5
+//! ```
+//!
+//! For the README benchmark, build with `--features liblzma` and pass
+//! `--mf bt4 --depth 0 --nice-len 96` to the pack command. The comparison
+//! script selects both with `python3 parity.py --liblzma --runs 5`.
 
 mod blocks;
 mod executable;
