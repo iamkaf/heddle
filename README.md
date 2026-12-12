@@ -2,18 +2,18 @@
 
 ![MIT license](https://shieldcn.dev/badge/License-MIT-527a79.svg?variant=secondary)
 
-Heddle is a filter that helps LZMA compress x86-64 machine code. Before compression it sorts each instruction's fields into separate streams, so opcodes sit next to opcodes and displacements next to displacements. It was built for Pinion, a game that has to fit on one floppy disk. On Pinion's core, Heddle comes out 121,299 bytes smaller than BCJ2. The wire format, version 2, is documented in [FORMAT.md](FORMAT.md), and the readers still accept version 1 members.
+Heddle is a filter that helps LZMA compress x86-64 machine code. Before compression it sorts each instruction's fields into separate streams, so opcodes sit next to opcodes and displacements next to displacements. It was built for Pinion, a game that has to fit on one floppy disk. On Pinion's core, Heddle comes out 130,325 bytes smaller than BCJ2. The wire format, version 2, is documented in [FORMAT.md](FORMAT.md), and the readers still accept version 1 members.
 
 | Input | Original | Plain LZMA | x86 BCJ + LZMA | BCJ2 + LZMA | Heddle |
 |---|---:|---:|---:|---:|---:|
-| Game core | 1,380,260 | 718,075 | 694,385 | 682,071 | 560,772 |
-| true | 32,304 | 11,787 | 11,343 | 11,244 | 11,070 |
-| ls | 153,400 | 62,685 | 60,315 | 58,679 | 55,602 |
-| sed | 119,888 | 54,021 | 51,483 | 50,068 | 47,105 |
-| xz | 103,312 | 41,058 | 38,382 | 37,889 | 34,713 |
-| Linked PE | 15,872 | 7,593 | 7,508 | 7,441 | 7,127 |
+| Game core | 1,380,260 | 718,075 | 694,385 | 682,071 | 551,746 |
+| true | 32,304 | 11,787 | 11,343 | 11,244 | 11,006 |
+| ls | 153,400 | 62,685 | 60,315 | 58,679 | 53,932 |
+| sed | 119,888 | 54,021 | 51,483 | 50,068 | 45,760 |
+| xz | 103,312 | 41,058 | 38,382 | 37,889 | 33,991 |
+| Linked PE | 15,872 | 7,593 | 7,508 | 7,441 | 7,044 |
 
-On the four Unix programs, BCJ2 already gets most of the gain. On `true`, Heddle is only 174 bytes smaller than BCJ2, less than the extra size of Heddle's decoder. For small programs, a custom decoder can cost more than the filter saves.
+On the four Unix programs, BCJ2 already gets most of the gain. On `true`, Heddle is only 238 bytes smaller than BCJ2, less than the extra size of Heddle's decoder. For small programs, a custom decoder can cost more than the filter saves.
 
 | Decoder | unpack.c (LZMA and member) | Filter | Total |
 |---|---:|---:|---:|
@@ -47,7 +47,7 @@ On Windows, build it with MSVC from a Developer Command Prompt (Visual Studio 20
 cl /O2 /DHEDDLE_CHECKED /D_7ZIP_ST pack.c unpack.c unsplit.c lzma/LzmaEnc.c lzma/LzFind.c lzma/Bra86.c /Fe:heddle.exe
 ```
 
-`pack` and `compare` compress with an 8 MiB window, the BT3 match finder, depth 256 and nice length 64 unless told otherwise. `--dict-size N` (from 4 KiB to the readers' 8 MiB), `--mf hc3|hc4|bt2|bt3|bt4`, `--depth N` (0 for the finder's default), `--nice-len N` and `--mode fast|normal` change how the encoder looks for matches, as a Python profile's keys of the same names do; the member's layout and lc/lp/pb stay the same, so every reader takes it.
+`pack` and `compare` compress with an 8 MiB window, the BT3 match finder, depth 256 and nice length 64 unless told otherwise. `--dict-size N` (from 4 KiB to the readers' 8 MiB), `--mf hc3|hc4|bt2|bt3|bt4`, `--depth N` (0 for the finder's default), `--nice-len N` and `--mode fast|normal` change how the encoder looks for matches, as a Python profile's keys of the same names do. The packer chooses the block boundaries and each block's lc/lp/pb from the options in [FORMAT.md](FORMAT.md).
 
 ```sh
 ./heddle pack image.bin image.hdl --code 0x2000 0x8000 --dict-size 0x200000
@@ -57,13 +57,13 @@ Heddle finds the code in little-endian x86-64 ELF and PE files by their .text se
 
 `pack.c` is the packer to use. `heddle.py`, with `split.py` and `opcodes.py`, is the Python reference implementation the format was developed in, and `tests/pack.py` checks the C packer against it. `python3 heddle.py` accepts the same commands and setting options as `./heddle`, its options over `heddle.LZMA`'s. Its API is:
 
-- `heddle.pack(data, bounds=None, profile=heddle.LZMA, native=None)`. A profile can change how hard the encoder searches, but not the stream's lc/lp/pb settings or a window over 8 MiB, since the member doesn't record them. With `native`, the path of the C packer built for this machine, the C packer makes the fields and the opcode dictionary and Python compresses them: the same member, several times faster. `split.native(build)` builds it with `$CC` (Clang on Windows) and keeps it in the directory `build`, named by a hash of the compiler and the files, so it is built once.
+- `heddle.pack(data, bounds=None, profile=heddle.LZMA, native=None)`. A profile controls how hard the encoder searches. It must keep the solid stream's lc/lp/pb at 3/0/2 and use a window of at most 8 MiB. With `native`, the path of the C packer built for this machine, the C packer makes the fields and the opcode dictionary and Python compresses them: the same member, several times faster. `split.native(build)` builds it with `$CC` (Clang on Windows) and keeps it in the directory `build`, named by a hash of the compiler and the files, so it is built once.
 - `heddle.unpack(member, limit=256 << 20)`
 - `heddle.compare(data, bounds=None)`
 
-`python3 heddle.py` packs the core of Pinion in 1.6 seconds on an 8-core Ryzen, and 0.4 with `native`. Either way, a member's LZMA streams are compressed side by side, in threads, as the C packer compresses them.
+On a Ryzen 9 7900X, packing Pinion's core takes 1.16 seconds with `heddle.pack`, 0.39 seconds with `native` and 0.36 seconds with the C packer (medians of five runs). Both packers compress candidate streams in parallel.
 
-The encoder in `lzma/` is Igor Pavlov's LZMA SDK 9.20 from [7-zip.org](https://www.7-zip.org/a/lzma920.tar.bz2), unmodified and in the public domain (`lzma/LICENSE`). It packs Pinion's core to 560,428 bytes, close to liblzma's 560,389 and better than the SDK's latest release, 26.01, at 561,482. On the five other programs it packs to 155,490 bytes, against 155,617 from the Python packer. To compress with liblzma instead, build with `-DHEDDLE_LIBLZMA -llzma` in place of `lzma/LzmaEnc.c` and `lzma/LzFind.c`. That build's output is byte-identical to the Python packer's with the same settings.
+The encoder in `lzma/` is Igor Pavlov's LZMA SDK 9.20 from [7-zip.org](https://www.7-zip.org/a/lzma920.tar.bz2), unmodified and in the public domain (`lzma/LICENSE`). With the C packer's defaults it packs Pinion's core to 552,169 bytes. The same settings with liblzma give 552,080 bytes. On the five other programs the SDK packs to 151,551 bytes in total, against 151,733 from the Python packer with the table's settings. To compress with liblzma instead, build with `-DHEDDLE_LIBLZMA -llzma` in place of `lzma/LzmaEnc.c` and `lzma/LzFind.c`. That build's output is byte-identical to the Python packer's with the same settings.
 
 ## Embed the decoder
 
@@ -92,6 +92,8 @@ Peak memory is the member, the output and the scratch buffer, plus 16,406 bytes 
 ## Why the transform works
 
 Opcodes tend to resemble other opcodes, and stack offsets tend to repeat. In ordinary machine code these fields are interleaved, which hides the repetition from LZMA. Heddle walks the instructions and sorts their fields into 19 streams, such as opcodes, displacements and immediates. Calls, long conditional branches and RIP-relative references are stored as offsets into the image, so every reference to the same target has the same bytes. LZMA then finds those repeats close together.
+
+The packer tries several ways to group adjacent fields and keeps the smallest combination, counting every block header. It also tries a dictionary for the opcode stream. A row can hold up to seven bytes, so forms that usually occur together can share a tag. In large dictionaries the packer groups short tags by which bytes usually follow them. LZMA uses the high three bits of the previous byte to choose a literal model for this stream, so these tags share a model. The field order stays the same throughout.
 
 The decoder's walker decides each step using only bytes it has already restored, so it makes the same choices as the packer's. An unfamiliar instruction, such as one with a vector prefix, can knock the walker out of step with the real instruction boundaries. That costs compression but not correctness: both walkers still agree, even on a partial final instruction. And since every pack decodes its output before writing it, a member the walkers disagree on is never written.
 
