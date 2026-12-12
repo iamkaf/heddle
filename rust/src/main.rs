@@ -1,10 +1,10 @@
-use heddle::{pack, MatchFinder, Mode, Settings};
+use heddle::{pack, pack_best, MatchFinder, Mode, Settings};
 use std::ffi::{OsStr, OsString};
 use std::{env, fs, io, process};
 
 fn usage() -> ! {
     eprintln!(
-        "usage: heddle pack INPUT OUTPUT [--code LO HI] [SETTING]
+        "usage: heddle pack [--best] INPUT OUTPUT [--code LO HI] [SETTING]
 SETTING: --dict-size N (at most 8 MiB), --nice-len N, --depth N,
          --mf hc3|hc4|bt2|bt3|bt4, --mode fast|normal"
     );
@@ -65,11 +65,13 @@ fn main() {
     if args.next().as_deref() != Some(OsStr::new("pack")) {
         usage();
     }
+    let mut best = false;
     let mut settings = Settings::default();
     let mut paths = Vec::new();
     let mut code = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
+            Some("--best") if !best => best = true,
             Some("--code") if code.is_none() => {
                 code = Some(integer::<u64>(&mut args)..integer::<u64>(&mut args));
             }
@@ -110,7 +112,8 @@ fn main() {
         }
         range.start as usize..range.end as usize
     });
-    let member = pack(&data, bounds, &settings).unwrap_or_else(|e| die(e));
+    let encode = if best { pack_best } else { pack };
+    let member = encode(&data, bounds, &settings).unwrap_or_else(|e| die(e));
     fs::write(output, member).unwrap_or_else(|e| file_error(output, e));
 }
 

@@ -17,9 +17,12 @@
 //! the native compression interface and the checked reader.
 //!
 //! ```text
-//! target/release/heddle pack INPUT OUTPUT [--code LO HI]
+//! target/release/heddle pack [--best] INPUT OUTPUT [--code LO HI]
 //! python3 parity.py --runs 5
 //! ```
+//!
+//! By default the result matches the C packer byte for byte. Use `--best`
+//! or [`pack_best`] to spend more time searching for smaller streams.
 //!
 //! For the README benchmark, build with `--features liblzma` and pass
 //! `--mf bt4 --depth 0 --nice-len 96` to the pack command. The comparison
@@ -112,6 +115,26 @@ pub fn pack(
     code: Option<Range<usize>>,
     settings: &Settings,
 ) -> Result<Vec<u8>, &'static str> {
+    encode(image, code, settings, false)
+}
+
+/// Search for a smaller member. The supplied settings are the starting
+/// point, and their dictionary size remains the upper bound. The result is
+/// no larger than [`pack`] and passes the same checked C reader.
+pub fn pack_best(
+    image: &[u8],
+    code: Option<Range<usize>>,
+    settings: &Settings,
+) -> Result<Vec<u8>, &'static str> {
+    encode(image, code, settings, true)
+}
+
+fn encode(
+    image: &[u8],
+    code: Option<Range<usize>>,
+    settings: &Settings,
+    search: bool,
+) -> Result<Vec<u8>, &'static str> {
     settings.validate()?;
     let code = match code {
         Some(range) => range,
@@ -120,7 +143,7 @@ pub fn pack(
     let fields = split(image, code)?;
     let need =
         u32::try_from(fields.bytes.len()).map_err(|_| "an image is at most 0xffffff00 bytes")?;
-    let (magic, payload) = blocks::payload(&fields, image.len(), settings)?;
+    let (magic, payload) = blocks::payload(&fields, image.len(), settings, search)?;
     if payload.len() > u32::MAX as usize - 16 {
         return Err("a member is at most 4 GiB - 1 bytes, the C reader's limit");
     }
@@ -145,6 +168,18 @@ mod tests {
             member,
             b"HDS2\0\0\0\0T\0\0\0\x6f\x5b\xe3\xbd\0\0\x6e\x81\x4d\xf3\xdf\xff\xff\x80\x02\0\0"
         );
+    }
+
+    #[test]
+    fn search_keeps_the_default_as_a_candidate() {
+        let fixture = include_bytes!("../../tests/v1.bin");
+        let settings = Settings::default();
+        for (image, code) in [(&[][..], 0..0), (&fixture[..], 300..2089)] {
+            let reference = pack(image, Some(code.clone()), &settings).unwrap();
+            let best = pack_best(image, Some(code.clone()), &settings).unwrap();
+            assert!(best.len() <= reference.len());
+            assert_eq!(best, pack_best(image, Some(code), &settings).unwrap());
+        }
     }
 
     #[test]

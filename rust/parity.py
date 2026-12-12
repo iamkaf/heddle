@@ -2,10 +2,13 @@
 
 python3 rust/parity.py --runs 5
 python3 rust/parity.py --liblzma --runs 5
+python3 rust/parity.py --best --runs 3
 python3 rust/parity.py /usr/bin/ls image.bin:0x2000:0x8000
 
 Use the six benchmark files when present, otherwise test.py's system binaries.
 The default uses the bundled SDK. --liblzma uses the README table's profile.
+--best also checks that the Rust search never grows a member, unpacks each
+winner with the standalone C reader and reports the search's size and time.
 """
 import argparse
 import os
@@ -47,7 +50,7 @@ def inputs(names):
             yield Path(name), []
 
 
-def compare(packers, path, output, options):
+def compare(packers, path, output, options, best):
     members, times = [], []
     for binary in packers:
         start = perf_counter()
@@ -59,31 +62,53 @@ def compare(packers, path, output, options):
     if a != b:
         at = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
         raise SystemExit(f"{path} {options}: first difference at byte {at}, sizes {len(a)} and {len(b)}")
-    return len(a), times
+    if best:
+        c, rust = packers
+        start = perf_counter()
+        subprocess.run([rust, "pack", "--best", path, output, *options], check=True)
+        times.append(perf_counter() - start)
+        b = output.read_bytes()
+        if len(b) > len(a):
+            raise SystemExit(f"{path} {options}: --best grew from {len(a)} to {len(b)}")
+        restored = output.with_name("restored")
+        subprocess.run([c, "unpack", output, restored], check=True)
+        if restored.read_bytes() != path.read_bytes():
+            raise SystemExit(f"{path} {options}: C did not restore --best")
+        restored.unlink()
+        output.unlink()
+    return b, times
 
 
-def benchmark(packers, paths, output, runs, profile):
+def benchmark(packers, paths, output, runs, profile, best):
     timing = f"Median of {runs} runs" if runs > 1 else "One run"
     encoder = "liblzma " + " ".join(profile) if profile else "SDK defaults"
-    print(f"{timing}, {encoder}")
-    print(f"{'Input':<20} {'Payload':>10} {'Member':>10} {'C (s)':>9} {'Rust (s)':>9}")
+    print(f"{timing}, {encoder}" + (" with Rust --best" if best else ""))
+    columns = ["C", "Rust"] + (["--best"] if best else [])
+    print(f"{'Input':<20} {'Payload':>10} {'Member':>10}", *(f"{name + ' (s)':>10}" for name in columns))
+
+    def row(name, size, count, samples):
+        print(f"{name:<20} {size - 16 * count:>10,} {size:>10,}",
+              *(f"{median(t):>10.4f}" for t in zip(*samples)), flush=True)
+
     total = 0
-    times = [[0.0, 0.0] for _ in range(runs)]
+    times = [[0.0] * len(columns) for _ in range(runs)]
     for path, code in paths:
         samples = []
+        previous = None
         for run in times:
-            size, elapsed = compare(packers, path, output, code + profile)
+            member, elapsed = compare(packers, path, output, code + profile, best)
+            if previous is not None and previous != member:
+                raise SystemExit(f"{path}: nondeterministic output")
+            previous = member
             samples.append(elapsed)
-            run[0] += elapsed[0]
-            run[1] += elapsed[1]
-        total += size
-        c, rust = map(median, zip(*samples))
-        print(f"{path.name:<20} {size - 16:>10,} {size:>10,} {c:>9.4f} {rust:>9.4f}", flush=True)
-    c, rust = map(median, zip(*times))
-    print(f"{'Total':<20} {total - 16 * len(paths):>10,} {total:>10,} {c:>9.4f} {rust:>9.4f}")
+            for i, seconds in enumerate(elapsed):
+                run[i] += seconds
+        total += len(member)
+        row(path.name, len(member), 1, samples)
+    row("Total", total, len(paths), times)
 
 
-def edges(packers, work):
+def edges(packers, work, best):
     image, output = work / "image", work / "member"
     rng = random.Random(3801)
     count = 0
@@ -91,7 +116,7 @@ def edges(packers, work):
     def check(data, lo, hi, *options):
         nonlocal count
         image.write_bytes(data)
-        compare(packers, image, output, ["--code", str(lo), str(hi), *options])
+        compare(packers, image, output, ["--code", str(lo), str(hi), *options], best)
         count += 1
 
     # The raw pack inputs from test.py, including its version 1 source image.
@@ -142,6 +167,7 @@ def refusals(packers, work):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--best", action="store_true")
     parser.add_argument("--liblzma", action="store_true")
     parser.add_argument("--runs", default=1, type=int)
     parser.add_argument("inputs", nargs="*", metavar="FILE[:LO:HI]")
@@ -151,8 +177,8 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         packers = build(work, args.liblzma)
-        benchmark(packers, list(inputs(args.inputs)), work / "member", args.runs, readme if args.liblzma else [])
-        edges(packers, work)
+        benchmark(packers, list(inputs(args.inputs)), work / "member", args.runs, readme if args.liblzma else [], args.best)
+        edges(packers, work, args.best)
         refusals(packers, work)
 
 

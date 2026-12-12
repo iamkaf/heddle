@@ -1,6 +1,7 @@
 use crate::native::compress;
 use crate::split::{Fields, JCC, OP};
-use crate::Settings;
+use crate::{MatchFinder, Mode, Settings};
+use std::sync::Mutex;
 use std::thread;
 
 const END: usize = OP + 2;
@@ -49,7 +50,7 @@ fn xor_targets(fields: &Fields) -> Vec<u8> {
     bytes
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Plain,
     Xor,
@@ -62,6 +63,7 @@ struct Job<'a> {
     props: u8,
     kind: Kind,
     input: &'a [u8],
+    settings: Settings,
     packed: Vec<u8>,
 }
 
@@ -71,14 +73,24 @@ impl Job<'_> {
     }
 }
 
-fn run(jobs: &mut [Job], settings: &Settings) -> Result<(), &'static str> {
+fn run(jobs: &mut [Job]) -> Result<(), &'static str> {
+    // Start large streams first. Only the work queue is reordered, so
+    // thread scheduling cannot change how ties are broken.
+    let mut queue: Vec<_> = jobs.iter_mut().filter(|j| !j.input.is_empty()).collect();
+    queue.sort_unstable_by_key(|job| job.input.len());
+    let workers = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8)
+        .min(queue.len());
+    let queue = Mutex::new(queue);
     thread::scope(|scope| {
         let mut handles = Vec::new();
-        for job in jobs.iter_mut().filter(|j| !j.input.is_empty()) {
+        for _ in 0..workers {
             let handle = thread::Builder::new()
-                .spawn_scoped(scope, move || {
-                    job.packed = compress(job.input, job.props, settings)?;
-                    Ok(())
+                .spawn_scoped(scope, || loop {
+                    let next = queue.lock().unwrap().pop();
+                    let Some(job) = next else { return Ok(()) };
+                    job.packed = compress(job.input, job.props, &job.settings)?;
                 })
                 .map_err(|_| "cannot start a thread")?;
             handles.push(handle);
@@ -90,9 +102,95 @@ fn run(jobs: &mut [Job], settings: &Settings) -> Result<(), &'static str> {
     })
 }
 
+// Spend the extra encodes only on streams in the cheapest path. First
+// choose literal and position contexts, then tune the match finder for
+// those contexts. Solid and dictionary properties are fixed by the reader.
+fn tune(jobs: &mut [Job], path: &[usize]) -> Result<(), &'static str> {
+    use MatchFinder::*;
+    for contexts in [true, false] {
+        let mut trials = Vec::new();
+        let mut owners = Vec::new();
+        for &i in path {
+            let job = &jobs[i];
+            let mut settings = job.settings;
+            settings.dict_size = settings.dict_size.min(job.input.len().max(4096) as u32);
+            let mut add = |props, settings| {
+                trials.push(Job {
+                    props,
+                    settings,
+                    packed: Vec::new(),
+                    ..*job
+                });
+                owners.push(i);
+            };
+            if contexts {
+                if i == 0 || job.kind == Kind::Dictionary {
+                    continue;
+                }
+                for (lc, lp, pb) in [
+                    (0, 0, 0),
+                    (1, 0, 0),
+                    (2, 0, 0),
+                    (3, 0, 0),
+                    (0, 0, 1),
+                    (0, 0, 2),
+                    (2, 0, 2),
+                    (3, 0, 1),
+                    (0, 1, 1),
+                    (0, 1, 2),
+                    (0, 2, 1),
+                    (0, 2, 2),
+                    (1, 2, 2),
+                    (2, 1, 2),
+                ] {
+                    let props = (pb * 5 + lp) * 9 + lc;
+                    if props != job.props {
+                        add(props, settings);
+                    }
+                }
+            } else {
+                for (mf, nice_len, depth) in [
+                    (Bt3, 64, 256),
+                    (Bt4, 32, 0),
+                    (Bt4, 96, 0),
+                    (Bt4, 128, 256),
+                    (Hc4, 64, 256),
+                ] {
+                    add(
+                        job.props,
+                        Settings {
+                            mf,
+                            nice_len,
+                            depth,
+                            mode: Mode::Normal,
+                            ..settings
+                        },
+                    );
+                }
+                if settings.dict_size > 4096 {
+                    settings.dict_size = (settings.dict_size / 2).max(4096);
+                    add(job.props, settings);
+                }
+            }
+        }
+        run(&mut trials)?;
+        for (trial, i) in trials.into_iter().zip(owners) {
+            if trial.packed.len() < jobs[i].packed.len() {
+                jobs[i] = trial;
+            }
+        }
+    }
+    Ok(())
+}
+
 type Payload = (&'static [u8; 4], Vec<u8>);
 
-pub fn payload(fields: &Fields, size: usize, settings: &Settings) -> Result<Payload, &'static str> {
+pub fn payload(
+    fields: &Fields,
+    size: usize,
+    settings: &Settings,
+    search: bool,
+) -> Result<Payload, &'static str> {
     if fields.bytes.len() < 1024 {
         return Ok((b"HDS2", compress(&fields.bytes, SOLID, settings)?));
     }
@@ -105,6 +203,7 @@ pub fn payload(fields: &Fields, size: usize, settings: &Settings) -> Result<Payl
         props: SOLID,
         kind: Kind::Plain,
         input: &fields.bytes,
+        settings: *settings,
         packed: Vec::new(),
     }];
     for &(start, stop, lc, lp, pb) in GROUPS {
@@ -119,6 +218,7 @@ pub fn payload(fields: &Fields, size: usize, settings: &Settings) -> Result<Payl
                 props: (pb * 5 + lp) * 9 + lc,
                 kind,
                 input,
+                settings: *settings,
                 packed: Vec::new(),
             })
         };
@@ -129,14 +229,14 @@ pub fn payload(fields: &Fields, size: usize, settings: &Settings) -> Result<Payl
             add(Kind::Dictionary, &dict);
         }
     }
-    run(&mut jobs, settings)?;
+    run(&mut jobs)?;
 
     // Include the nine-byte header except on empty ranges. Equal costs
     // keep the first candidate even when a later one finished sooner.
     let mut cost = [u64::MAX; END + 1];
     let mut best = [None; END + 1];
     cost[0] = 0;
-    for job in &jobs[1..] {
+    for (i, job) in jobs.iter().enumerate().skip(1) {
         if cost[job.start] == u64::MAX || job.packed_len() > u32::MAX as u64 {
             continue;
         }
@@ -148,24 +248,32 @@ pub fn payload(fields: &Fields, size: usize, settings: &Settings) -> Result<Payl
             };
         if bytes < cost[job.stop] {
             cost[job.stop] = bytes;
-            best[job.stop] = Some(job);
+            best[job.stop] = Some(i);
         }
     }
     if cost[END] >= jobs[0].packed.len() as u64 {
+        if search {
+            tune(&mut jobs, &[0])?;
+        }
         return Ok((b"HDS2", std::mem::take(&mut jobs[0].packed)));
     }
 
     let mut path = Vec::new();
     let mut end = END;
-    while let Some(job) = best[end] {
+    while let Some(i) = best[end] {
+        let job = &jobs[i];
         if !job.input.is_empty() {
-            path.push(job);
+            path.push(i);
         }
         end = job.start;
     }
+    if search {
+        tune(&mut jobs, &path)?;
+    }
     let mut magic = b"HDB2";
     let mut blocks = Vec::with_capacity(cost[END] as usize);
-    for job in path.into_iter().rev() {
+    for i in path.into_iter().rev() {
+        let job = &jobs[i];
         if job.kind == Kind::Xor {
             magic = b"HDX2";
         }
