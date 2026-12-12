@@ -350,8 +350,14 @@ static void encode(buf *data, const uint8_t *ops, const buf *tokens)
     if (rows && forms[rank[0]].count >= 2) {
         size_t s = 255 - (rows - 1) / 255;
         size_t shorts = s < rows ? s : rows;
+        /* Frequent long tags get low second bytes. Sort within each
+           band to keep the column deltas small. */
+        size_t frequent = shorts;
+        while (frequent < rows && forms[rank[frequent]].count >= 24)
+            frequent++;
         qsort(rank, shorts, sizeof *rank, by_length);
-        qsort(rank + shorts, rows - shorts, sizeof *rank, by_length);
+        qsort(rank + shorts, frequent - shorts, sizeof *rank, by_length);
+        qsort(rank + frequent, rows - frequent, sizeof *rank, by_length);
         put1(data, (unsigned)(rows & 255));
         put1(data, (unsigned)(rows >> 8));
         for (int lane = 0; lane < 8; lane++) {   /* each column delta coded */

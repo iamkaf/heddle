@@ -12,10 +12,15 @@ def encode(tokens, cap=65025):
     forms = [t for t, _ in counts.most_common(min(cap, 65025))]
     count = len(forms)
     short = 255 - (count - 1) // 255
+    # Reserve the low second bytes of long tags for frequent forms.
+    # Sort within each band to keep the column deltas small.
+    frequent = max(short, sum(counts[t] >= 24 for t in forms))
+
     def by_length(form):
         return len(form), form
 
-    forms = sorted(forms[:short], key=by_length) + sorted(forms[short:], key=by_length)
+    forms = (sorted(forms[:short], key=by_length) + sorted(forms[short:frequent], key=by_length)
+             + sorted(forms[frequent:], key=by_length))
     tags = {}
     data = bytearray(struct.pack("<H", count))
     for i, form in enumerate(forms):
