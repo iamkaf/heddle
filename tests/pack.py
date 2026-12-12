@@ -171,6 +171,14 @@ once = b"".join(b"\x3e" + f for f in forms[:100])   # eight-byte forms must be l
 ops = b"".join(ops[:5000]) + once + b"".join(ops[5000:])
 check("forms", ops, (0, len(ops)))
 
+# Common neighboring forms share a row, stopping at seven bytes. A
+# different predecessor must still leave the second form on its own.
+chain = [bytes([b]) for b in range(0x50, 0x58)]
+paired = chain * 120 + [b"\x90", chain[1]] * 20
+assert opcodes.combine(paired) == [b"".join(chain[:7]), chain[7]] * 120 + paired[-40:]
+image = b"".join(paired)
+check("pairs", image, (0, len(image)))
+
 # A PE the packers find .text in, holding real code, and malformed headers
 # both refuse with the same words.
 def pe(text, machine=0x8664, name=b".text\0\0\0", sections=1):

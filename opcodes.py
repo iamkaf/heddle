@@ -3,7 +3,33 @@ from collections import Counter
 import struct
 
 
+def combine(tokens):
+    """Use one tag for forms that nearly always occur together. Test
+    just the predecessor at first sight, so we count one pair per form."""
+    before = {}
+    matches = Counter()
+    counts = Counter(tokens)
+    prev = None
+    for t in tokens:
+        if counts[t] >= 100 and before.setdefault(t, prev) == prev and prev is not None:
+            matches[t] += 1
+        prev = t
+    pairs = {t: before[t] for t, n in matches.items() if n >= 100 and 4 * n >= 3 * counts[t]}
+    if not pairs:
+        return tokens
+    out = []
+    prev = None
+    for t in tokens:
+        if prev is not None and pairs.get(t) == prev and len(out[-1]) + len(t) <= 7:
+            out[-1] += t
+        else:
+            out.append(t)
+        prev = t
+    return out
+
+
 def encode(tokens, cap=65025):
+    tokens = combine(tokens)
     counts = Counter(t for t in tokens if len(t) <= 7)
     # Once a table pays for itself, a long tag can be cheaper than
     # escaping even a single occurrence as a literal.

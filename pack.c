@@ -269,7 +269,7 @@ static void split(buf *fields, const uint8_t *mem, size_t n, size_t lo, size_t h
 
 typedef struct {
     uint64_t key;                       /* the length, then up to seven bytes */
-    uint32_t count, first;
+    uint32_t count, first, matches;
     int32_t row;
 } form;
 
@@ -305,46 +305,82 @@ static void literals(buf *data, buf *pending)
     pending->n = 0;
 }
 
-/* Even a form seen once can cost less as a long tag than as a literal.
-   Keep up to the format's 65,025 rows, most common first. Empty when
-   no form repeats. */
-static void encode(buf *data, const uint8_t *ops, const buf *tokens)
+/* Count the forms at the given OP offsets. A form too long for a
+   dictionary row gets no index. */
+static size_t index_forms(const uint8_t *ops, const uint32_t *offset, size_t count,
+                          uint32_t *id, uint32_t *slot, size_t slots)
 {
-    size_t count = tokens->n / 4 - 1, slots = 1, nforms = 0;
-    uint32_t *slot, *rank;
-
-    data->n = 0;
-    while (slots < 2 * count + 2)
-        slots *= 2;
-    slot = malloc(slots * sizeof *slot);
-    forms = malloc((count + 1) * sizeof *forms);
-    rank = malloc((count + 1) * sizeof *rank);
-    if (!slot || !forms || !rank)
-        die("out of memory");
+    size_t nforms = 0;
     memset(slot, 0xFF, slots * sizeof *slot);
-    uint64_t *keys = malloc((count + 1) * sizeof *keys);
-    if (!keys)
-        die("out of memory");
     for (size_t i = 0; i < count; i++) {
-        uint32_t from = load4(tokens->b + 4 * i), len = load4(tokens->b + 4 * i + 4) - from;
-        keys[i] = 0;
+        uint32_t from = offset[i], len = offset[i + 1] - from;
+        id[i] = UINT32_MAX;
         if (len > 7)
             continue;
         uint64_t key = (uint64_t)len << 56;
         for (uint32_t j = 0; j < len; j++)
             key |= (uint64_t)ops[from + j] << 8 * j;
-        keys[i] = key;
         size_t h = (size_t)(key * 0x9E3779B97F4A7C15u >> 20) & (slots - 1);
         while (slot[h] != UINT32_MAX && forms[slot[h]].key != key)
             h = (h + 1) & (slots - 1);
         if (slot[h] == UINT32_MAX) {
             slot[h] = (uint32_t)nforms;
-            forms[nforms] = (form){ key, 0, (uint32_t)i, -1 };
-            rank[nforms] = (uint32_t)nforms;
-            nforms++;
+            forms[nforms++] = (form){ key, 0, (uint32_t)i, 0, -1 };
         }
-        forms[slot[h]].count++;
+        id[i] = slot[h];
+        form *f = &forms[id[i]];
+        f->count++;
+        if (f->first && id[i - 1] == id[f->first - 1])
+            f->matches++;
     }
+    return nforms;
+}
+
+/* Try only the predecessor at first sight, keeping one count per form.
+   Omit the boundary if this pair is common and accounts for at least
+   three quarters of the form's uses. Never exceed a seven-byte row. */
+static size_t combine(uint32_t *offset, const uint32_t *id, size_t count)
+{
+    size_t kept = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (i && id[i] != UINT32_MAX) {
+            const form *f = &forms[id[i]];
+            if (f->matches >= 100 && f->matches >= f->count - f->count / 4
+                && id[i - 1] == id[f->first - 1] && offset[i + 1] - offset[kept - 1] <= 7)
+                continue;
+        }
+        offset[kept++] = offset[i];
+    }
+    offset[kept] = offset[count];
+    return kept;
+}
+
+/* Even a form seen once can cost less as a long tag than as a literal.
+   Keep up to the format's 65,025 rows, most common first. Empty when
+   no form repeats. */
+static void encode(buf *data, const uint8_t *ops, const buf *tokens)
+{
+    size_t count = tokens->n / 4 - 1, slots = 1;
+    data->n = 0;
+    while (slots < 2 * count + 2)
+        slots *= 2;
+    uint32_t *slot = malloc(slots * sizeof *slot);
+    uint32_t *id = malloc((count + 1) * sizeof *id);
+    uint32_t *offset = malloc((count + 1) * sizeof *offset);
+    uint32_t *rank = malloc((count + 1) * sizeof *rank);
+    forms = malloc((count + 1) * sizeof *forms);
+    if (!slot || !forms || !rank || !offset || !id)
+        die("out of memory");
+    for (size_t i = 0; i <= count; i++)
+        offset[i] = load4(tokens->b + 4 * i);
+    size_t nforms = index_forms(ops, offset, count, id, slot, slots);
+    size_t combined = combine(offset, id, count);
+    if (combined < count) {
+        count = combined;
+        nforms = index_forms(ops, offset, count, id, slot, slots);
+    }
+    for (size_t i = 0; i < nforms; i++)
+        rank[i] = (uint32_t)i;
     qsort(rank, nforms, sizeof *rank, by_count);
     size_t rows = nforms < 65025 ? nforms : 65025;
     if (rows && forms[rank[0]].count >= 2) {
@@ -380,16 +416,9 @@ static void encode(buf *data, const uint8_t *ops, const buf *tokens)
             forms[rank[i]].row = (int32_t)i;
         buf pending = { 0 };
         for (size_t i = 0; i < count; i++) {
-            uint32_t from = load4(tokens->b + 4 * i), len = load4(tokens->b + 4 * i + 4) - from;
-            int32_t row = -1;
-            if (len <= 7) {
-                size_t h = (size_t)(keys[i] * 0x9E3779B97F4A7C15u >> 20) & (slots - 1);
-                while (forms[slot[h]].key != keys[i])
-                    h = (h + 1) & (slots - 1);
-                row = forms[slot[h]].row;
-            }
+            int32_t row = id[i] == UINT32_MAX ? -1 : forms[id[i]].row;
             if (row < 0) {
-                put(&pending, ops + from, len);
+                put(&pending, ops + offset[i], offset[i + 1] - offset[i]);
                 continue;
             }
             literals(data, &pending);
@@ -406,7 +435,8 @@ static void encode(buf *data, const uint8_t *ops, const buf *tokens)
     free(slot);
     free(forms);
     free(rank);
-    free(keys);
+    free(id);
+    free(offset);
 }
 
 /* ---- LZMA: raw LZMA1 with an end marker ---- */
