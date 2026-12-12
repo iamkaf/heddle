@@ -4,3 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 publish = false
+
+[features]
+# Match pack.c built with -DHEDDLE_LIBLZMA -llzma instead of the bundled SDK.
+liblzma = []
