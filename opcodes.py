@@ -28,6 +28,59 @@ def combine(tokens):
     return out
 
 
+def cluster(forms, tokens, short):
+    """Put short tags followed by similar bytes in the same lc=3 model.
+    A long tag's second byte also selects a model, but stays fixed."""
+    index = {t: i for i, t in enumerate(forms)}
+    follows = [Counter() for _ in range(256 + 8)]
+    prev = None
+    for t in tokens:
+        i = index.get(t)
+        if i is None:
+            prev = None
+            continue
+        if i < short:
+            first = last = i + 1
+        else:
+            offset, page = divmod(i - short, 255 - short)
+            first, last = short + 1 + page, 256 + (offset >> 5)
+        if prev is not None:
+            follows[prev][first] += 1
+        prev = last
+
+    order = list(range(1, short + 1))
+    for _ in range(12):
+        # Estimate the bit cost of each tag's followers in each model.
+        cost = []
+        for group in range((short >> 5) + 1):
+            hist = follows[256 + group].copy()
+            for i, tag in enumerate(order, 1):
+                if i >> 5 == group:
+                    hist.update(follows[tag])
+            bits = (sum(hist.values()) + 256).bit_length()
+            price = [bits - (hist[b] + 1).bit_length() for b in range(256)]
+            cost.append([sum(n * price[b] for b, n in row.items()) for row in follows[:short + 1]])
+        changed = False
+        for i, x in enumerate(order):
+            a = (i + 1) >> 5
+            best, gain = i, 0
+            for j, y in enumerate(order):
+                b = (j + 1) >> 5
+                saved = cost[a][x] + cost[b][y] - cost[a][y] - cost[b][x]
+                if saved > gain:
+                    best, gain = j, saved
+            if gain:
+                order[i], order[best] = order[best], x
+                changed = True
+        if not changed:
+            break
+    # Keep the original length/byte order inside each model.
+    for start in range(0, short + 1, 32):
+        lo, hi = max(start - 1, 0), start + 31
+        order[lo:hi] = sorted(order[lo:hi])
+    forms[:short] = [forms[tag - 1] for tag in order]
+
+
 def encode(tokens, cap=65025):
     tokens = combine(tokens)
     counts = Counter(t for t in tokens if len(t) <= 7)
@@ -54,6 +107,8 @@ def encode(tokens, cap=65025):
 
     forms = (sorted(forms[:short], key=by_length) + sorted(forms[short:frequent], key=by_length)
              + sorted(forms[frequent:], key=by_length))
+    if short >= 32 and 255 - short >= 32:
+        cluster(forms, tokens, short)
     tags = {}
     data = bytearray(struct.pack("<H", count))
     for i, form in enumerate(forms):

@@ -355,6 +355,96 @@ static size_t combine(uint32_t *offset, const uint32_t *id, size_t count)
     return kept;
 }
 
+static unsigned bits(uint64_t n)
+{
+    unsigned b = 0;
+    for (; n; n >>= 1)
+        b++;
+    return b;
+}
+
+/* Group short tags by the bytes that follow them. With lc=3, each
+   group of 32 shares a literal model. Long tags contribute followers
+   to the model of their second byte, but their positions stay fixed. */
+static void cluster(uint32_t *rank, const uint32_t *id, size_t count, size_t shorts)
+{
+    uint32_t (*follows)[256] = calloc(256 + 8, sizeof *follows);
+    uint32_t order[256];
+    size_t prev = 0;
+    if (!follows)
+        die("out of memory");
+    for (size_t i = 0; i < count; i++) {
+        int32_t row = id[i] == UINT32_MAX ? -1 : forms[id[i]].row;
+        if (row < 0) {
+            prev = 0;
+            continue;
+        }
+        size_t first = (size_t)row + 1, tail = first;
+        if ((size_t)row >= shorts) {
+            size_t index = (size_t)row - shorts;
+            first = shorts + 1 + index % (255 - shorts);
+            tail = 256 + (index / (255 - shorts) >> 5);
+        }
+        if (prev)
+            follows[prev][first]++;
+        prev = tail;
+    }
+    for (size_t i = 1; i <= shorts; i++)
+        order[i] = (uint32_t)i;
+    for (int pass = 0; pass < 12; pass++) {
+        /* Estimate the bit cost of each tag's followers in each model.
+           Index by original tag so swaps within a pass need no recount. */
+        int64_t cost[8][256] = { { 0 } };
+        for (size_t g = 0; g <= shorts >> 5; g++) {
+            uint64_t hist[256], total = 0;
+            for (int b = 0; b < 256; b++) {
+                hist[b] = 1ull + follows[256 + g][b];
+                for (size_t i = 1; i <= shorts; i++)
+                    if (i >> 5 == g)
+                        hist[b] += follows[order[i]][b];
+                total += hist[b];
+            }
+            for (int b = 0; b < 256; b++) {
+                int64_t price = bits(total) - bits(hist[b]);
+                for (size_t i = 1; i <= shorts; i++)
+                    cost[g][i] += price * follows[i][b];
+            }
+        }
+        int changed = 0;
+        for (size_t i = 1; i <= shorts; i++) {
+            size_t a = i >> 5, best = i;
+            uint32_t x = order[i];
+            int64_t gain = 0;
+            for (size_t j = 1; j <= shorts; j++) {
+                size_t b = j >> 5;
+                uint32_t y = order[j];
+                int64_t saved = cost[a][x] + cost[b][y] - cost[a][y] - cost[b][x];
+                if (saved > gain)
+                    best = j, gain = saved;
+            }
+            if (gain) {
+                uint32_t tmp = order[i];
+                order[i] = order[best], order[best] = tmp;
+                changed = 1;
+            }
+        }
+        if (!changed)
+            break;
+    }
+    /* Keep the original length/byte order inside each model. */
+    for (size_t i = 1; i <= shorts; i++)
+        order[i] = rank[order[i] - 1];
+    for (size_t i = 1; i <= shorts; ) {
+        size_t end = (i / 32 + 1) * 32;
+        if (end > shorts + 1)
+            end = shorts + 1;
+        qsort(order + i, end - i, sizeof *order, by_length);
+        i = end;
+    }
+    memcpy(rank, order + 1, shorts * sizeof *rank);
+    free(follows);
+}
+
 /* Even a form seen once can cost less as a long tag than as a literal.
    Keep up to the format's 65,025 rows, most common first. Empty when
    no form repeats. */
@@ -399,6 +489,13 @@ static void encode(buf *data, const uint8_t *ops, const buf *tokens)
         qsort(rank, shorts, sizeof *rank, by_length);
         qsort(rank + shorts, frequent - shorts, sizeof *rank, by_length);
         qsort(rank + frequent, rows - frequent, sizeof *rank, by_length);
+        for (size_t i = 0; i < rows; i++)
+            forms[rank[i]].row = (int32_t)i;
+        if (s >= 32 && 255 - s >= 32) {
+            cluster(rank, id, count, shorts);
+            for (size_t i = 0; i < shorts; i++)
+                forms[rank[i]].row = (int32_t)i;
+        }
         put1(data, (unsigned)(total & 255));
         put1(data, (unsigned)(total >> 8));
         for (int lane = 0; lane < 8; lane++) {   /* each column delta coded */
@@ -412,8 +509,6 @@ static void encode(buf *data, const uint8_t *ops, const buf *tokens)
             for (size_t i = rows; i < total; i++)
                 put1(data, 0);          /* unused rows repeat the last */
         }
-        for (size_t i = 0; i < rows; i++)
-            forms[rank[i]].row = (int32_t)i;
         buf pending = { 0 };
         for (size_t i = 0; i < count; i++) {
             int32_t row = id[i] == UINT32_MAX ? -1 : forms[id[i]].row;
