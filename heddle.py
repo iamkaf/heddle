@@ -74,9 +74,18 @@ def compress(data, filters=None):
     return lzma.compress(data, format=lzma.FORMAT_RAW, filters=filters or [LZMA])
 
 
-# Independent LZMA contexts for small operands, larger immediates and
-# targets, opcodes, and verbatim data. Each block describes its own bounds.
-GROUPS = ((9, 0, 0, 2), (18, 1, 2, 2), (19, 3, 0, 0), (None, 0, 1, 2))
+# Each candidate covers fields [start, stop), in order of increasing
+# stop. The header goes with the first field, and field 19 is the data.
+# A single block can use different properties than a solid member.
+GROUPS = (
+    (0, 9, 0, 0, 2),
+    (0, 11, 0, 0, 2), (9, 11, 0, 0, 0),
+    (0, 14, 0, 0, 2),
+    (9, 18, 1, 2, 2), (11, 18, 1, 2, 2), (14, 18, 0, 1, 2),
+    (18, 19, 3, 0, 0),
+    (19, 20, 0, 1, 2), (19, 20, 0, 1, 1), (19, 20, 3, 0, 1), (19, 20, 3, 0, 3),
+    (0, 20, 0, 0, 0), (0, 20, 2, 0, 0),
+)
 
 
 def jcc_xor(fields, inverse=False):
@@ -96,43 +105,52 @@ def jcc_xor(fields, inverse=False):
 
 
 def grouped(fields, profile, size, tokens=None, encoded=None, pool=None):
-    """The blocks of a grouped member, and whether the JCC stream's XOR
-    made its block smaller: each block's tries compressed side by side in
-    pool, if one is given. encoded: opcodes.encode(tokens), if made already."""
+    """Try overlapping groups, keeping the cheapest path to each boundary.
+    Include the block headers and the dictionary's intermediate size."""
     lengths = struct.unpack_from(f"<{split.NS}I", fields, 8)
     head = 8 + 4 * split.NS
-    jcc_index = split.ORDER.index(split.JCC)
-    jcc = head + sum(lengths[:jcc_index])
+    offsets = [0] + [head + sum(lengths[:i]) for i in range(1, split.NS + 1)] + [len(fields)]
+    jcc = split.ORDER.index(split.JCC)
+    xored = jcc_xor(fields) if lengths[jcc] else None
     tries = []
-    start = 0
-    for stop, lc, lp, pb in GROUPS:
-        end = len(fields) if stop is None else head + sum(lengths[:stop])
-        if start < end:
-            filters = [dict(profile, lc=lc, lp=lp, pb=pb)]
-            block = [later(pool, fields[start:end], filters), None, None]
-            if start <= jcc < end and lengths[jcc_index]:
-                block[1] = later(pool, jcc_xor(fields)[start:end], filters)
-            if stop == split.OP + 1 and (tokens or encoded):
-                if encoded is None:
-                    encoded = opcodes.encode(tokens)
-                if 0 < len(encoded) <= size:
-                    block[2] = later(pool, encoded, filters)
-            tries.append(((pb * 5 + lp) * 9 + lc, end - start, block))
-        start = end
+    for start, stop, lc, lp, pb in GROUPS:
+        if start == 0 and stop == split.NS + 1 and len(fields) > 65536:
+            continue
+        a, b = offsets[start], offsets[stop]
+        if a == b:
+            tries.append((start, stop, 0, False, None))
+            continue
+        filters = [dict(profile, lc=lc, lp=lp, pb=pb)]
+        props = (pb * 5 + lp) * 9 + lc
+        tries.append((start, stop, props, False, later(pool, fields[a:b], filters)))
+        if xored is not None and start <= jcc < stop <= split.OP:
+            tries.append((start, stop, props, True, later(pool, xored[a:b], filters)))
+        if start == split.OP and (encoded or tokens):
+            if encoded is None:
+                encoded = opcodes.encode(tokens)
+            if 0 < len(encoded) <= size:
+                tries.append((start, stop, 253, False, later(pool, encoded, filters)))
+
+    best = {0: (0, [], False)}
+    for start, stop, props, xor, result in tries:
+        if start not in best:
+            continue
+        cost, path, used_xor = best[start]
+        if result:
+            block = result()
+            if props == 253:
+                block = struct.pack("<I", len(encoded)) + block
+            if len(block) > LIMIT:
+                continue
+            cost += 9 + len(block)
+            path = path + [(props, block, offsets[stop] - offsets[start])]
+        if stop not in best or cost < best[stop][0]:
+            best[stop] = cost, path, used_xor or xor
+    if split.NS + 1 not in best:
+        return None, False
+    _, path, used_xor = best[split.NS + 1]
     payload = bytearray()
-    used_xor = False
-    for props, raw, (plain, xored, dictionary) in tries:
-        block = plain()
-        if xored:
-            other = xored()
-            if len(other) < len(block):
-                used_xor, block = True, other
-        if dictionary:
-            candidate = struct.pack("<I", len(encoded)) + dictionary()
-            if len(candidate) < len(block):
-                props, block = 253, candidate
-        if len(block) > LIMIT:
-            return None, False
+    for props, block, raw in path:
         payload += struct.pack("<BII", props, len(block), raw)
         payload += block
     return bytes(payload), used_xor

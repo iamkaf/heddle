@@ -645,13 +645,32 @@ static void compress(buf *out, const uint8_t *in, size_t n, const setting *s, un
 
 /* ---- Side by side ---- */
 
-/* A stream to compress: compress()'s arguments. */
+/* Candidates cover fields [start, stop), in order of increasing stop.
+   The header goes with the first field, and field 19 is the data.
+   A single block can use different properties than a solid member. */
 typedef struct {
-    buf *out;
+    unsigned start, stop, lc, lp, pb;
+} group;
+
+static const group SOLID = { 0, NS + 1, 3, 0, 2 };
+static const group GROUPS[] = {
+    { 0, 9, 0, 0, 2 },
+    { 0, 11, 0, 0, 2 }, { 9, 11, 0, 0, 0 },
+    { 0, 14, 0, 0, 2 },
+    { 9, 18, 1, 2, 2 }, { 11, 18, 1, 2, 2 }, { 14, 18, 0, 1, 2 },
+    { 18, 19, 3, 0, 0 },
+    { 19, 20, 0, 1, 2 }, { 19, 20, 0, 1, 1 }, { 19, 20, 3, 0, 1 }, { 19, 20, 3, 0, 3 },
+    { 0, 20, 0, 0, 0 }, { 0, 20, 2, 0, 0 },
+};
+enum { NGROUPS = sizeof GROUPS / sizeof *GROUPS, MAX_JOBS = 1 + 2 * NGROUPS };
+
+typedef struct {
+    const group *g;
     const uint8_t *in;
     size_t n;
     const setting *s;
-    unsigned lc, lp, pb;
+    int xored, dictionary;
+    buf out;
 } job;
 
 #ifdef _WIN32
@@ -661,24 +680,25 @@ static void *work(void *p)
 #endif
 {
     job *j = p;
-    compress(j->out, j->in, j->n, j->s, j->lc, j->lp, j->pb);
+    if (j->n)
+        compress(&j->out, j->in, j->n, j->s, j->g->lc, j->g->lp, j->g->pb);
     return 0;
 }
 
-/* Each of n jobs, at most 32, in a thread of its own, side by side, as
+/* Each of n jobs, at most MAX_JOBS, in a thread of its own, side by side, as
    heddle.py compresses a member's tries: the same bytes as one after
    another, in the time of the longest. */
 static void side_by_side(job *jobs, int n)
 {
 #ifdef _WIN32
-    HANDLE t[32];
+    HANDLE t[MAX_JOBS];
     for (int i = 0; i < n; i++)
         if (!(t[i] = (HANDLE)_beginthreadex(NULL, 1u << 20, work, &jobs[i], 0, NULL)))
             die("cannot start a thread");
     for (int i = 0; i < n; i++)
         WaitForSingleObject(t[i], INFINITE), CloseHandle(t[i]);
 #else
-    pthread_t t[32];
+    pthread_t t[MAX_JOBS];
     pthread_attr_t a;
     if (pthread_attr_init(&a) || pthread_attr_setstacksize(&a, 1u << 20))
         die("cannot start a thread");
@@ -709,91 +729,87 @@ static uint32_t crc32(uint32_t crc, const uint8_t *p, size_t n)
     return ~crc;
 }
 
-/* Each block its own LZMA context: small operands, larger immediates and
-   targets, opcodes, the data. */
-static const uint8_t GROUPS[4][4] = { { 9, 0, 0, 2 }, { 18, 1, 2, 2 }, { 19, 3, 0, 0 }, { NS + 1, 0, 1, 2 } };
-
-/* The member of fields, an image of n bytes: one stream of them all, or,
-   if smaller, a block a group, each of the smallest of its tries: the
-   group, the group with the JCC stream's u32s each XORed with the one
-   before, and the opcode dictionary of ops and tokens. Every try is
-   compressed side by side. */
+/* Keep the cheapest path to each field boundary, including the block
+   headers and the dictionary's intermediate size. An empty range costs
+   nothing and writes no block. The solid stream is always an option. */
 static void member(buf *out, const buf *fields, size_t n, const uint8_t *ops, const buf *tokens, const setting *s)
 {
     const uint8_t *f = fields->b;
-    size_t offset[NS + 2], start = 0;
-    buf tries[13] = { { 0 } }, xored = { 0 }, dict = { 0 }, blocks = { 0 }, *payload = &tries[0];
-    job jobs[13];
-    int njobs = 0, at[4][3], xor = 0, whole = 1;
+    size_t offset[NS + 2] = { 0 };
+    buf xored = { 0 }, dict = { 0 }, blocks = { 0 };
+    job jobs[MAX_JOBS], *best[NS + 2] = { 0 };
+    uint64_t cost[NS + 2] = { 0 };
+    int njobs = 0;
     const char *magic = "HDS2";
 
     if (n > 0xFFFFFF00u || fields->n > LIMIT)
         die("an image is at most 0xffffff00 bytes");
-    jobs[njobs++] = (job){ &tries[0], f, fields->n, s, 3, 0, 2 };
-    memset(at, 0xFF, sizeof at);
-    if (fields->n >= 1024) {             /* small members cannot recover the block headers */
-        offset[0] = 4 * (NS + 2);
-        for (int i = 0; i < NS; i++)
-            offset[i + 1] = offset[i] + load4(f + 8 + 4 * i);
+    jobs[njobs++] = (job){ &SOLID, f, fields->n, s, 0, 0, { 0 } };
+    if (fields->n >= 1024) {
+        size_t end = 4 * (NS + 2);
+        for (int i = 0; i < NS; i++) {
+            end += load4(f + 8 + 4 * i);
+            offset[i + 1] = end;
+        }
         offset[NS + 1] = fields->n;
-        for (int g = 0; g < 4; g++) {
-            unsigned stop = GROUPS[g][0], lc = GROUPS[g][1], lp = GROUPS[g][2], pb = GROUPS[g][3];
-            size_t end = offset[stop], jcc = offset[JCC_AT];
-            if (start < end) {
-                at[g][0] = njobs;
-                jobs[njobs] = (job){ &tries[njobs], f + start, end - start, s, lc, lp, pb }, njobs++;
-                if (start <= jcc && jcc < end && offset[JCC_AT + 1] > jcc) {
-                    put(&xored, f + start, end - start);
-                    uint32_t prev = 0;
-                    for (size_t p = jcc - start; p < offset[JCC_AT + 1] - start; p += 4) {
-                        uint32_t v = load4(xored.b + p);
-                        store4(xored.b + p, v ^ prev);
-                        prev = v;
-                    }
-                    at[g][1] = njobs;
-                    jobs[njobs] = (job){ &tries[njobs], xored.b, xored.n, s, lc, lp, pb }, njobs++;
-                }
-                if (stop == OP + 1 && tokens->n > 4) {
-                    encode(&dict, ops, tokens);
-                    if (dict.n && dict.n <= n) {
-                        at[g][2] = njobs;
-                        jobs[njobs] = (job){ &tries[njobs], dict.b, dict.n, s, lc, lp, pb }, njobs++;
-                    }
-                }
+        if (offset[JCC_AT] < offset[JCC_AT + 1]) {
+            put(&xored, f, offset[OP]);
+            uint32_t prev = 0;
+            for (size_t p = offset[JCC_AT]; p < offset[JCC_AT + 1]; p += 4) {
+                uint32_t v = load4(f + p);
+                store4(xored.b + p, v ^ prev);
+                prev = v;
             }
-            start = end;
+        }
+        for (int i = 0; i < NGROUPS; i++) {
+            const group *g = &GROUPS[i];
+            size_t a = offset[g->start], b = offset[g->stop];
+            if (!g->start && g->stop == NS + 1 && fields->n > 65536)
+                continue;
+            jobs[njobs++] = (job){ g, f + a, b - a, s, 0, 0, { 0 } };
+            if (xored.n && g->start <= JCC_AT && JCC_AT < g->stop && g->stop <= OP)
+                jobs[njobs++] = (job){ g, xored.b + a, b - a, s, 1, 0, { 0 } };
+            else if (g->start == OP && tokens->n > 4) {
+                encode(&dict, ops, tokens);
+                if (dict.n && dict.n <= n)
+                    jobs[njobs++] = (job){ g, dict.b, dict.n, s, 0, 1, { 0 } };
+            }
         }
     }
     side_by_side(jobs, njobs);
-    start = 0;
-    for (int g = 0; g < 4 && fields->n >= 1024; g++) {
-        size_t end = offset[GROUPS[g][0]];
-        unsigned props = (GROUPS[g][3] * 5u + GROUPS[g][2]) * 9 + GROUPS[g][1];
-        if (at[g][0] >= 0) {
-            buf *block = &tries[at[g][0]];
-            if (at[g][1] >= 0 && tries[at[g][1]].n < block->n)
-                block = &tries[at[g][1]], xor = 1;
-            if (at[g][2] >= 0 && 4 + tries[at[g][2]].n < block->n) {
-                if (4 + tries[at[g][2]].n > LIMIT)
-                    whole = 0;
-                put1(&blocks, 253);
-                put4(&blocks, (uint32_t)(4 + tries[at[g][2]].n));
-                put4(&blocks, (uint32_t)(end - start));
-                put4(&blocks, (uint32_t)dict.n);
-                put(&blocks, tries[at[g][2]].b, tries[at[g][2]].n);
-            } else {
-                if (block->n > LIMIT)
-                    whole = 0;
-                put1(&blocks, props);
-                put4(&blocks, (uint32_t)block->n);
-                put4(&blocks, (uint32_t)(end - start));
-                put(&blocks, block->b, block->n);
-            }
-        }
-        start = end;
+    for (int i = 1; i < njobs; i++) {
+        job *j = &jobs[i];
+        unsigned a = j->g->start, b = j->g->stop;
+        uint64_t packed = (uint64_t)j->out.n + (j->dictionary ? 4 : 0);
+        if ((a && !best[a]) || packed > LIMIT)
+            continue;
+        uint64_t bytes = cost[a] + (j->n ? 9 + packed : 0);
+        if (!best[b] || bytes < cost[b])
+            best[b] = j, cost[b] = bytes;
     }
-    if (fields->n >= 1024 && whole && blocks.n < payload->n)
-        payload = &blocks, magic = xor ? "HDX2" : "HDB2";
+    buf *payload = &jobs[0].out;
+    if (best[NS + 1] && cost[NS + 1] < payload->n) {
+        job *path[NS + 1];
+        int length = 0;
+        for (unsigned b = NS + 1; b; b = best[b]->g->start)
+            path[length++] = best[b];
+        magic = "HDB2";
+        while (length) {
+            job *j = path[--length];
+            const group *g = j->g;
+            if (!j->n)
+                continue;
+            if (j->xored)
+                magic = "HDX2";
+            put1(&blocks, j->dictionary ? 253 : (g->pb * 5 + g->lp) * 9 + g->lc);
+            put4(&blocks, (uint32_t)j->out.n + (j->dictionary ? 4 : 0));
+            put4(&blocks, (uint32_t)(offset[g->stop] - offset[g->start]));
+            if (j->dictionary)
+                put4(&blocks, (uint32_t)dict.n);
+            put(&blocks, j->out.b, j->out.n);
+        }
+        payload = &blocks;
+    }
     if (payload->n > LIMIT - 16)
         die("a member is at most 4 GiB - 1 bytes, the C reader's limit");
     out->n = 0;
@@ -803,7 +819,7 @@ static void member(buf *out, const buf *fields, size_t n, const uint8_t *ops, co
     put4(out, crc32(crc32(0, out->b, 12), payload->b, payload->n));
     put(out, payload->b, payload->n);
     for (int i = 0; i < njobs; i++)
-        free(tries[i].b);
+        free(jobs[i].out.b);
     free(xored.b), free(dict.b), free(blocks.b);
 }
 
