@@ -9,8 +9,15 @@ def encode(tokens, cap=65025):
     # escaping even a single occurrence as a literal.
     if cap <= 0 or max(counts.values(), default=0) < 2:
         return b""
-    forms = [t for t, _ in counts.most_common(min(cap, 65025))]
+    cap = min(cap, 65025)
+    forms = [t for t, _ in counts.most_common(cap)]
     count = len(forms)
+    # With lc=3, the high three bits of the last byte select the next
+    # literal model. Give long-tag prefixes whole models in large tables.
+    pages = (count - 1) // 255
+    aligned = ((pages + 31) // 32 * 32) * 255 + 1
+    if pages > 32 and count < aligned <= cap:
+        count = aligned
     short = 255 - (count - 1) // 255
     # Reserve the low second bytes of long tags for frequent forms.
     # Sort within each band to keep the column deltas small.
@@ -37,6 +44,7 @@ def encode(tokens, cap=65025):
         column = table[lane::8]
         data.append(column[0])
         data.extend((b-a) & 255 for a, b in zip(column, column[1:]))
+        data.extend(bytes(count - len(forms)))   # unused rows repeat the last
     literals = bytearray()
     for t in tokens:
         tag = tags.get(t)

@@ -348,7 +348,12 @@ static void encode(buf *data, const uint8_t *ops, const buf *tokens)
     qsort(rank, nforms, sizeof *rank, by_count);
     size_t rows = nforms < 65025 ? nforms : 65025;
     if (rows && forms[rank[0]].count >= 2) {
-        size_t s = 255 - (rows - 1) / 255;
+        /* With lc=3 each run of 32 possible previous bytes shares a
+           literal model. Align the long-tag prefixes in large tables. */
+        size_t pages = (rows - 1) / 255;
+        size_t aligned = (pages + 31) / 32 * 32 * 255 + 1;
+        size_t total = pages > 32 && rows < aligned && aligned <= 65025 ? aligned : rows;
+        size_t s = 255 - (total - 1) / 255;
         size_t shorts = s < rows ? s : rows;
         /* Frequent long tags get low second bytes. Sort within each
            band to keep the column deltas small. */
@@ -358,8 +363,8 @@ static void encode(buf *data, const uint8_t *ops, const buf *tokens)
         qsort(rank, shorts, sizeof *rank, by_length);
         qsort(rank + shorts, frequent - shorts, sizeof *rank, by_length);
         qsort(rank + frequent, rows - frequent, sizeof *rank, by_length);
-        put1(data, (unsigned)(rows & 255));
-        put1(data, (unsigned)(rows >> 8));
+        put1(data, (unsigned)(total & 255));
+        put1(data, (unsigned)(total >> 8));
         for (int lane = 0; lane < 8; lane++) {   /* each column delta coded */
             unsigned before = 0;
             for (size_t i = 0; i < rows; i++) {
@@ -368,6 +373,8 @@ static void encode(buf *data, const uint8_t *ops, const buf *tokens)
                 put1(data, i ? (b - before) & 255 : b);
                 before = b;
             }
+            for (size_t i = rows; i < total; i++)
+                put1(data, 0);          /* unused rows repeat the last */
         }
         for (size_t i = 0; i < rows; i++)
             forms[rank[i]].row = (int32_t)i;
