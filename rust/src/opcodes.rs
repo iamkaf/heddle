@@ -161,15 +161,24 @@ fn literals(out: &mut Vec<u8>, span: &[u8]) {
     }
 }
 
-fn encode(ops: &[u8], offsets: &[u32]) -> Vec<u8> {
+#[derive(PartialEq)]
+enum Layout {
+    Standard,
+    Aligned,
+    AlignedPairs,
+}
+
+fn encode(ops: &[u8], offsets: &[u32], layout: Layout) -> Vec<u8> {
     let (mut forms, mut ids) = index(ops, offsets);
     let combined;
     let mut offsets = offsets;
-    if forms.len() > 32 * 255 {
+    if forms.len() > 32 * 255 || layout == Layout::AlignedPairs {
         combined = combine(offsets, &forms, &ids);
         if combined.len() < offsets.len() {
             offsets = &combined;
             (forms, ids) = index(ops, offsets);
+        } else if layout == Layout::AlignedPairs {
+            return Vec::new();
         }
     }
     if !forms.iter().any(|f| f.count > 1) {
@@ -183,11 +192,12 @@ fn encode(ops: &[u8], offsets: &[u32]) -> Vec<u8> {
     let rows = rank.len();
     let pages = (rows - 1) / 255;
     let aligned = pages.next_multiple_of(32) * 255 + 1;
-    let total = if pages > 32 && rows < aligned && aligned <= MAX_ROWS {
-        aligned
-    } else {
-        rows
-    };
+    let total =
+        if (layout != Layout::Standard || pages > 32) && rows < aligned && aligned <= MAX_ROWS {
+            aligned
+        } else {
+            rows
+        };
     let short = 255 - (total - 1) / 255;
     let short_rows = short.min(rows);
     let frequent = rank
@@ -303,11 +313,31 @@ fn emit(
 }
 
 impl Fields {
+    // In a smaller dictionary, rounding the long-tag prefixes up to
+    // one complete context can pay for the extra zero deltas. Try it
+    // both with and without combining common instruction pairs.
+    pub(crate) fn aligned_dictionaries(&self, original: &[u8], limit: usize) -> Vec<Vec<u8>> {
+        if original.is_empty() || limit < 2 + 8 * (32 * 255 + 1) {
+            return Vec::new();
+        }
+        let rows = u16::from_le_bytes([original[0], original[1]]);
+        if !(256..=32 * 255).contains(&rows) {
+            return Vec::new();
+        }
+        let ops = &self.bytes[self.offsets[OP]..self.offsets[OP + 1]];
+        [Layout::Aligned, Layout::AlignedPairs]
+            .into_iter()
+            .map(|layout| encode(ops, &self.tokens, layout))
+            .filter(|table| !table.is_empty() && table.len() <= limit)
+            .collect()
+    }
+
     /// The uncompressed dictionary block, empty if no eligible form repeats.
     pub fn dictionary(&self) -> Vec<u8> {
         encode(
             &self.bytes[self.offsets[OP]..self.offsets[OP + 1]],
             &self.tokens,
+            Layout::Standard,
         )
     }
 }
@@ -318,16 +348,16 @@ mod tests {
 
     #[test]
     fn no_repeat_or_no_eligible_form() {
-        assert!(encode(&[], &[0]).is_empty());
-        assert!(encode(&[1, 2], &[0, 1, 2]).is_empty());
-        assert!(encode(&[0; 16], &[0, 8, 16]).is_empty());
+        assert!(encode(&[], &[0], Layout::Standard).is_empty());
+        assert!(encode(&[1, 2], &[0, 1, 2], Layout::Standard).is_empty());
+        assert!(encode(&[0; 16], &[0, 8, 16], Layout::Standard).is_empty());
     }
 
     #[test]
     fn literal_spans_cross_form_boundaries() {
         let mut ops = vec![0x90; 302];
         ops[1..301].fill(0x66);
-        let encoded = encode(&ops, &[0, 1, 201, 301, 302]);
+        let encoded = encode(&ops, &[0, 1, 201, 301, 302], Layout::Standard);
         assert_eq!(
             &encoded[..13],
             &[1, 0, 1, 0x90, 0, 0, 0, 0, 0, 0, 1, 0, 255]
@@ -352,7 +382,7 @@ mod tests {
             ops.extend(i.to_le_bytes());
             offsets.push(ops.len() as u32);
         }
-        let table = encode(&ops, &offsets);
+        let table = encode(&ops, &offsets, Layout::Standard);
         let rows = u16::from_le_bytes([table[0], table[1]]) as usize;
         assert_eq!(rows, 64 * 255 + 1);
         // Four short tags for the chain, its last byte, NOP and the
@@ -361,6 +391,23 @@ mod tests {
             table.len(),
             2 + 8 * rows + 2 * 120 + 2 * 20 + 2 * 9000 - 187
         );
+    }
+
+    #[test]
+    fn only_the_search_pads_small_opcode_tables() {
+        let ops: Vec<_> = (0..256u16)
+            .cycle()
+            .take(512)
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let offsets: Vec<_> = (0..=1024).step_by(2).collect();
+        let rows = |layout| {
+            let table = encode(&ops, &offsets, layout);
+            u16::from_le_bytes([table[0], table[1]])
+        };
+        assert_eq!(rows(Layout::Standard), 256);
+        assert_eq!(rows(Layout::Aligned), 32 * 255 + 1);
+        assert!(encode(&ops, &offsets, Layout::AlignedPairs).is_empty());
     }
 
     #[test]

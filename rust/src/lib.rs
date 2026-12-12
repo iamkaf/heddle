@@ -18,7 +18,7 @@
 //!
 //! ```text
 //! target/release/heddle pack [--best] INPUT OUTPUT [--code LO HI]
-//! python3 parity.py --runs 5
+//! python3 parity.py --best --runs 5
 //! ```
 //!
 //! By default the result matches the C packer byte for byte. Use `--best`
@@ -118,9 +118,11 @@ pub fn pack(
     encode(image, code, settings, false)
 }
 
-/// Search for a smaller member. The supplied settings are the starting
-/// point, and their dictionary size remains the upper bound. The result is
-/// no larger than [`pack`] and passes the same checked C reader.
+/// Search for a smaller member. Try more block boundaries, dictionaries
+/// for numeric fields, and alternate opcode tables. Tune LZMA properties
+/// and match settings on the cheapest path. The supplied settings are the
+/// starting point, and their dictionary size remains the upper bound.
+/// The result is no larger than [`pack`] and passes the same checked C reader.
 pub fn pack_best(
     image: &[u8],
     code: Option<Range<usize>>,

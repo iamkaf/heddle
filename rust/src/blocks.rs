@@ -264,6 +264,9 @@ pub fn payload(
     }
     let mut dictionaries = Vec::new();
     if search {
+        for table in fields.aligned_dictionaries(&dict, size) {
+            dictionaries.push((OP, OP + 1, table));
+        }
         // I32 and MOV can include 16-bit operands. Try halfwords there.
         for (start, stop, width) in [
             (5, 6, 4),
