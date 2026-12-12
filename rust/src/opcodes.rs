@@ -203,11 +203,69 @@ fn encode(ops: &[u8], offsets: &[u32]) -> Vec<u8> {
         assign(&mut forms, &rank[..short]);
     }
 
+    emit(ops, offsets, &forms, &ids, &rank, total)
+}
+
+// A dictionary block can expand to any contiguous part of the fields.
+// Numeric order makes successive column deltas small. Also try reserving
+// the one-byte tags for common values, sorting each band independently.
+pub(crate) fn words(bytes: &[u8], width: usize, limit: usize) -> Vec<Vec<u8>> {
+    if bytes.len() < 256 || bytes.len() / width > MAX_ROWS * 4 {
+        return Vec::new();
+    }
+    let mut offsets: Vec<_> = (0..bytes.len() as u32).step_by(width).collect();
+    offsets.push(bytes.len() as u32);
+    let (mut forms, ids) = index(bytes, &offsets);
+    let rows = forms.len();
+    if rows > MAX_ROWS || rows == ids.len() {
+        return Vec::new();
+    }
+    let mut tables = Vec::new();
+    let pages = (rows - 1) / 255;
+    let mut layouts = vec![(rows, 0)];
+    if pages > 0 {
+        layouts.push((rows, 255 - pages));
+        // Give long-tag prefixes their own literal context.
+        if pages < 32 {
+            layouts.push((32 * 255 + 1, 255 - 32));
+        }
+    }
+    for (total, frequent) in layouts {
+        if 2 + 8 * total + ids.len() > limit {
+            continue;
+        }
+        let mut rank: Vec<_> = (0..rows).collect();
+        if frequent > 0 {
+            rank.select_nth_unstable_by_key(frequent, |&i| (Reverse(forms[i].count), i));
+        }
+        let numeric =
+            |&i: &usize, &j: &usize| forms[i].bytes.iter().rev().cmp(forms[j].bytes.iter().rev());
+        rank[..frequent].sort_unstable_by(numeric);
+        rank[frequent..].sort_unstable_by(numeric);
+        assign(&mut forms, &rank);
+        let encoded = emit(bytes, &offsets, &forms, &ids, &rank, total);
+        if encoded.len() <= limit {
+            tables.push(encoded);
+        }
+    }
+    tables
+}
+
+fn emit(
+    ops: &[u8],
+    offsets: &[u32],
+    forms: &[Form],
+    ids: &[usize],
+    rank: &[usize],
+    total: usize,
+) -> Vec<u8> {
+    let rows = rank.len();
+    let short = 255 - (total - 1) / 255;
     let mut out = Vec::with_capacity(2 + total * 8 + ids.len());
     out.extend((total as u16).to_le_bytes());
     for lane in 0..8 {
         let mut before = 0;
-        for &id in &rank {
+        for &id in rank {
             let bytes = forms[id].bytes;
             let b = if lane == 0 {
                 bytes.len() as u8
@@ -221,7 +279,7 @@ fn encode(ops: &[u8], offsets: &[u32]) -> Vec<u8> {
     }
 
     let mut pending = 0;
-    for (i, id) in ids.into_iter().enumerate() {
+    for (i, id) in ids.iter().copied().enumerate() {
         if let Some(row) = forms.get(id).and_then(|f| f.row) {
             literals(&mut out, &ops[pending..offsets[i] as usize]);
             let (first, tail) = tag(row, short);
@@ -293,6 +351,21 @@ mod tests {
             table.len(),
             2 + 8 * rows + 2 * 120 + 2 * 20 + 2 * 9000 - 187
         );
+    }
+
+    #[test]
+    fn word_dictionaries_respect_the_intermediate_size_limit() {
+        let mut bytes: Vec<_> = (0..300u32)
+            .cycle()
+            .take(1200)
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        bytes.extend([1, 2]); // a final 16-bit immediate
+        let tables = words(&bytes, 4, usize::MAX);
+        assert_eq!(tables.len(), 3);
+        let min = tables.iter().map(Vec::len).min().unwrap();
+        assert!(words(&bytes, 4, min - 1).is_empty());
+        assert!(words(&bytes, 4, min).iter().any(|t| t.len() == min));
     }
 
     #[test]

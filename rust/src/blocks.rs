@@ -1,4 +1,5 @@
 use crate::native::compress;
+use crate::opcodes;
 use crate::split::{Fields, JCC, OP};
 use crate::{MatchFinder, Mode, Settings};
 use std::sync::Mutex;
@@ -31,6 +32,26 @@ const GROUPS: &[(usize, usize, u8, u8, u8)] = &[
     (19, 20, 2, 0, 1),
     (0, 20, 0, 0, 0),
     (0, 20, 2, 0, 0),
+];
+
+// Additional paths through the displacement, immediate and branch
+// groups allow individual streams to use a dictionary.
+const SPLITS: &[(usize, usize, u8, u8, u8)] = &[
+    (0, 5, 0, 0, 1),
+    (5, 6, 0, 1, 2),
+    (6, 7, 0, 2, 2),
+    (7, 8, 0, 0, 2),
+    (8, 9, 0, 2, 2),
+    (11, 12, 0, 1, 1),
+    (12, 13, 2, 0, 2),
+    (13, 14, 0, 0, 2),
+    (13, 18, 0, 2, 2),
+    (14, 15, 2, 1, 2),
+    (15, 16, 1, 2, 2),
+    (16, 17, 0, 2, 2),
+    (17, 18, 0, 0, 1),
+    (14, 16, 0, 1, 2),
+    (16, 18, 0, 2, 2),
 ];
 
 fn xor_targets(fields: &Fields) -> Vec<u8> {
@@ -73,6 +94,13 @@ impl Job<'_> {
     }
 }
 
+// A longer window cannot find more matches. Avoid paying for an 8 MiB
+// match finder on every small trial, particularly with liblzma.
+fn for_stream(mut settings: Settings, len: usize) -> Settings {
+    settings.dict_size = settings.dict_size.min(len.max(4096) as u32);
+    settings
+}
+
 fn run(jobs: &mut [Job]) -> Result<(), &'static str> {
     // Start large streams first. Only the work queue is reordered, so
     // thread scheduling cannot change how ties are broken.
@@ -112,8 +140,7 @@ fn tune(jobs: &mut [Job], path: &[usize]) -> Result<(), &'static str> {
         let mut owners = Vec::new();
         for &i in path {
             let job = &jobs[i];
-            let mut settings = job.settings;
-            settings.dict_size = settings.dict_size.min(job.input.len().max(4096) as u32);
+            let mut settings = for_stream(job.settings, job.input.len());
             let mut add = |props, settings| {
                 trials.push(Job {
                     props,
@@ -206,11 +233,17 @@ pub fn payload(
         settings: *settings,
         packed: Vec::new(),
     }];
-    for &(start, stop, lc, lp, pb) in GROUPS {
+    let splits = if search { SPLITS } else { &[] };
+    for (i, &(start, stop, lc, lp, pb)) in GROUPS.iter().chain(splits).enumerate() {
         if start == 0 && stop == END && fields.bytes.len() > 65536 {
             continue;
         }
         let range = offsets[start]..offsets[stop];
+        let profile = if i < GROUPS.len() {
+            *settings
+        } else {
+            for_stream(*settings, range.len())
+        };
         let mut add = |kind, input| {
             jobs.push(Job {
                 start,
@@ -218,7 +251,7 @@ pub fn payload(
                 props: (pb * 5 + lp) * 9 + lc,
                 kind,
                 input,
-                settings: *settings,
+                settings: profile,
                 packed: Vec::new(),
             })
         };
@@ -228,6 +261,39 @@ pub fn payload(
         } else if start == OP && !dict.is_empty() && dict.len() <= size {
             add(Kind::Dictionary, &dict);
         }
+    }
+    let mut dictionaries = Vec::new();
+    if search {
+        // I32 and MOV can include 16-bit operands. Try halfwords there.
+        for (start, stop, width) in [
+            (5, 6, 4),
+            (6, 7, 4),
+            (7, 8, 4),
+            (5, 8, 4),
+            (8, 9, 4),
+            (11, 12, 2),
+            (12, 13, 4),
+            (15, 16, 4),
+            (16, 17, 4),
+            (17, 18, 2),
+        ] {
+            let input = &fields.bytes[offsets[start]..offsets[stop]];
+            for table in opcodes::words(input, width, size) {
+                dictionaries.push((start, stop, table));
+            }
+        }
+        for (start, stop, table) in &dictionaries {
+            jobs.push(Job {
+                start: *start,
+                stop: *stop,
+                props: 3,
+                kind: Kind::Dictionary,
+                input: table,
+                settings: for_stream(*settings, table.len()),
+                packed: Vec::new(),
+            });
+        }
+        jobs[1..].sort_by_key(|j| j.stop);
     }
     run(&mut jobs)?;
 
@@ -311,6 +377,31 @@ mod tests {
             assert_eq!(xored[start..start + 4], (prev ^ target).to_le_bytes());
             prev = target;
         }
+    }
+
+    #[test]
+    fn dictionary_of_call_targets_round_trips() {
+        let mut image = Vec::new();
+        let mut seed = 3801u32;
+        for _ in 0..8192 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let target = (seed >> 16) % 192 * 4;
+            let delta = target.wrapping_sub(image.len() as u32 + 5);
+            image.push(0xe8);
+            image.extend(delta.to_le_bytes());
+        }
+        let member = crate::pack_best(&image, Some(0..image.len()), &Settings::default()).unwrap();
+        assert_eq!(&member[..4], b"HDB2");
+        let mut blocks = &member[16..];
+        while !blocks.is_empty() {
+            let len = u32::from_le_bytes(blocks[1..5].try_into().unwrap());
+            let raw = u32::from_le_bytes(blocks[5..9].try_into().unwrap());
+            if blocks[0] == 253 && raw == 8192 * 4 {
+                return;
+            }
+            blocks = &blocks[9 + len as usize..];
+        }
+        panic!("no dictionary block for CALL");
     }
 
     #[test]
