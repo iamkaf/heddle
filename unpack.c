@@ -323,6 +323,33 @@ static int opcodes(uint8_t *src, uint32_t n, uint8_t *dst, uint32_t size)
     return out != size;
 }
 
+#ifdef HEDDLE_STATE
+/* How far after dst an overlapping scratch must start: past the largest
+   dictionary block's intermediate bytes, which go to dst, and at least a
+   16th of the image, so unsplit.c slides the fields at most 16 times. */
+uint32_t heddle_gap(const uint8_t *src, uint32_t bytes)
+{
+    uint32_t pos = 16, size, gap, packed, encoded;
+    if (bytes < 21)
+        return 0;
+    __builtin_memcpy(&size, src + 4, 4);
+    gap = size / 16;
+    if (src[2] != 'B' && src[2] != 'X')
+        return gap;
+    while (bytes - pos >= 13) {
+        __builtin_memcpy(&packed, src + pos + 1, 4);
+        __builtin_memcpy(&encoded, src + pos + 9, 4);
+        if (src[pos] == 253 && encoded > gap && encoded <= size)
+            gap = encoded;
+        pos += 9;
+        if (packed > bytes - pos)
+            break;
+        pos += packed;
+    }
+    return gap;
+}
+#endif
+
 int heddle_decode(STATE_ const uint8_t *src, uint32_t bytes, uint8_t *dst,
                   uint32_t capacity, uint8_t *scratch, uint32_t available)
 {
@@ -338,6 +365,10 @@ int heddle_decode(STATE_ const uint8_t *src, uint32_t bytes, uint8_t *dst,
     __builtin_memcpy(&stored, src + 12, 4);
     if (size > capacity || size > 0xffffff00u || need > available || need < 80)
         return 1;
+#ifdef HEDDLE_STATE
+    if ((uintptr_t)scratch - (uintptr_t)dst < heddle_gap(src, bytes))
+        return 1;
+#endif
 #if PTRDIFF_MAX < UINT32_MAX
     /* unsplit.c subtracts pointers within scratch: with 32-bit pointers,
        scratch must not pass PTRDIFF_MAX. */

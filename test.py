@@ -373,6 +373,12 @@ tokens = table([row(r) for r in seven] + [row(form(9, 7), 8)]) + bytes([1, 2, 3,
 dictionary(tokens, b"".join(seven[t - 1] for t in (1, 2, 3, 4, 5, 6, 6)) + lookup(tokens, 6), "invalid opcode length")
 dictionary(base + tags + b"\1", ops, "invalid opcode span")
 dictionary(base + tags[:-1], ops, "incomplete opcode stream")
+# Intermediate bytes that outgrow the image, whose buffer holds them.
+member, _ = dict_member(base + tags, ops)
+head, opcode_block = blocks(member)
+packed = heddle.compress(base + tags + b"\1" * 64, [dict(heddle.LZMA, pb=0)])
+agree(regroup(member, [head, [253, struct.pack("<I", len(base + tags) + 64) + packed, opcode_block[2]]]),
+      reason="invalid opcode block")
 # Rows are checked when a tag uses them: an unused malformed row is
 # accepted by both readers.
 dictionary(table([row(r) for r in rows] + [row(b"", 9)]) + tags, ops)

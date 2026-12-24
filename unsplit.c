@@ -67,6 +67,7 @@ static const uint8_t order[NS] BYTES = {
 #define lim h->lim
 #define end h->end
 #define failed h->failed
+#define floor h->floor
 #define heddle_join heddle_join_with
 #else
 #define STATE_
@@ -78,6 +79,33 @@ static uint32_t o, lim;
 static uint8_t *end[NS + 1];
 static int failed;
 #endif
+#endif
+
+#ifdef HEDDLE_STATE
+/* The program may be put together over its own streams. Each of its bytes
+   leaves one free in them, so when it reaches the first unread stream, what
+   is left of each is moved up against the next, the last one first, and the
+   gap the program started with is there again. The bytes left are zero. */
+__attribute__((noinline)) static void slide(heddle_state *h)
+{
+    uint8_t *to = end[NS], *from;
+    unsigned i, s, b;
+
+    for (i = NS + 1; i--;) {
+        s = i == NS || h->legacy ? i : order[i];
+        from = end[s];
+        end[s] = to;
+        if (from == to)
+            to = st[s];
+        else while (from != st[s]) {
+            b = *--from;
+            *from = 0;
+            *--to = (uint8_t)b;
+        }
+        st[s] = to;
+    }
+    floor = (uint32_t)((uintptr_t)to - (uintptr_t)dst);
+}
 #endif
 
 /* Moves the next n bytes of stream s to the program, as far as lim, and
@@ -95,6 +123,10 @@ __attribute__((noinline)) static unsigned take(STATE_ unsigned s, unsigned n)
     while (n--) {
         b = *st[s];
         *st[s]++ = 0;
+#ifdef HEDDLE_STATE
+        if (o == floor)
+            slide(h);
+#endif
         if (o < lim)
             dst[o] = (uint8_t)b;
         o++;
@@ -123,6 +155,10 @@ void heddle_unsplit(uint8_t *to, uint32_t n, uint8_t *src)
     p = src + 4 * (NS + 2 - legacy);
     dst = to;
     o = 0;
+#ifdef HEDDLE_STATE
+    floor = (uint32_t)((uintptr_t)p - (uintptr_t)dst);
+    h->legacy = legacy;
+#endif
     for (i = 0; i < NS + 2 - legacy; i++) {     /* where the code is, then the lengths */
         __builtin_memcpy(&v, src + 4 * i, 4);
         __builtin_memcpy(src + 4 * i, &zero, 4);
@@ -261,5 +297,6 @@ void heddle_unsplit(uint8_t *to, uint32_t n, uint8_t *src)
 #undef lim
 #undef end
 #undef failed
+#undef floor
 #undef heddle_join
 #endif

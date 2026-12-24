@@ -32,10 +32,17 @@ typedef struct {
     const uint8_t *in;
     uint32_t inlen, inpos, range, code;
     uint8_t *dst, *st[20], *end[20];    /* unsplit.c's */
-    uint32_t o, lim;
-    int failed;
+    uint32_t o, lim, floor;
+    int failed, legacy;
 } heddle_state;
 int heddle_decode_with(heddle_state *state, const uint8_t *src, uint32_t bytes,
                        uint8_t *dst, uint32_t capacity, uint8_t *scratch,
                        uint32_t available);
+
+/* With HEDDLE_STATE, scratch may also overlap dst, if it starts at least
+   heddle_gap(src, bytes) bytes after it: the image is then put together over
+   the fields it is made from. One buffer of the gap and the member's scratch
+   size holds both. The gap is never more than the image size; a smaller one
+   than the member needs is refused. */
+uint32_t heddle_gap(const uint8_t *src, uint32_t bytes);
 #endif

@@ -33,6 +33,12 @@ C = {
     "zero length": ("if (!length || length > size - out)", "if (length > size - out)"),
     "overrun": ("if (!length || length > size - out)", "if (!length)"),
     "incomplete": ("    return out != size;\n}", "    return 0;\n}"),
+    "intermediate size": ("if (encoded > size || expand(", "if (expand("),
+    "gap": ("    if ((uintptr_t)scratch - (uintptr_t)dst < heddle_gap(src, bytes))\n        return 1;\n", ""),
+    "gap of a short member": ("    if (bytes < 21)\n        return 0;\n", ""),
+    "gap of a short block": ("while (bytes - pos >= 13)", "while (bytes != pos)"),
+    "gap past the end": ("        if (packed > bytes - pos)\n            break;\n", ""),
+    "gap over the image": (" && encoded <= size)", ")"),
 }
 PY = {
     "short block": ('    if len(data) < 2:\n        raise ValueError("invalid opcode dictionary")\n', ""),

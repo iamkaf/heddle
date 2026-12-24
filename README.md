@@ -22,7 +22,7 @@ On the four Unix programs, BCJ2 already gets most of the gain. On `true`, Heddle
 | 7-Zip BCJ2 | 1,365 | 1,043 | 2,408 |
 | Heddle, trusted raw path | 1,365 | 1,418 | 2,783 |
 | Heddle, checked member | 2,473 | 1,721 | 4,194 |
-| Heddle, checked member, caller's state | 2,526 | 1,715 | 4,241 |
+| Heddle, checked member, caller's state | 2,653 | 1,908 | 4,561 |
 
 Every column uses the same inputs. The game core is the raw image of Pinion commit c00684d, with its code at file offsets [8192, 1250955). The other five are fixed programs from a private corpus. Sizes cover the whole input file. Heddle filters only the .text section (for the raw image, the linked code range), while BCJ and BCJ2 scan the whole file. Plain LZMA, x86 BCJ and Heddle use Python's liblzma with raw LZMA1, an 8 MiB dictionary and nice length 96. That is the default profile, and the core uses it too. BCJ2 is 7-Zip 26.04 with three LZMA streams at the same settings plus a range-coded control stream, and its size is the packed size 7-Zip reports. Container headers are left out: a Heddle member adds a 16-byte header on top. The nine-byte headers of a member's blocks are part of the payload, so they are counted.
 
@@ -106,6 +106,19 @@ int damaged = heddle_decode_with(&state, member, member_bytes, image, image_capa
 
 The state needs no setting up and can be used again for the next member. Without `HEDDLE_STATE` you get the smaller static decoder, `heddle_decode`.
 
+### Use less scratch memory
+
+With `HEDDLE_STATE`, the scratch buffer may overlap the output, and the image is put together over the fields it is made from. `heddle_gap` says how many bytes after the output the scratch must start, so one buffer of that gap and the scratch size holds both:
+
+```c
+uint32_t gap = heddle_gap(member, member_bytes);
+uint8_t *buffer = malloc((size_t)gap + scratch_bytes);  /* the image ends up at its start */
+int damaged = heddle_decode_with(&state, member, member_bytes, buffer, image_bytes,
+                                 buffer + gap, scratch_bytes);
+```
+
+The gap is a 16th of the image, or the size of the member's largest dictionary block before expansion (FORMAT.md) if that is more. Counting the member, the buffers and the state, one buffer takes 24% to 33% less memory than two on the inputs above: 2,530,246 bytes instead of 3,328,726 for the game core. Decoding takes up to 2% longer than with separate buffers.
+
 ## Why the transform works
 
 Opcodes tend to resemble other opcodes, and stack offsets tend to repeat. In ordinary machine code these fields are interleaved, which hides the repetition from LZMA. Heddle walks the instructions and sorts their fields into 19 streams, such as opcodes, displacements and immediates. Calls, long conditional branches and RIP-relative references are stored as offsets into the image, so every reference to the same target has the same bytes. LZMA then finds those repeats close together.
@@ -118,7 +131,7 @@ Heddle builds on earlier work. BCJ converts branch targets, BCJ2 moves branch op
 
 ## Run the tests
 
-`CC=clang python3 test.py` builds the decoder with AddressSanitizer and UndefinedBehaviorSanitizer, with static state and with the caller's, and runs both on:
+`CC=clang python3 test.py` builds the decoder with AddressSanitizer and UndefinedBehaviorSanitizer, with static state and with the caller's, and runs both on the cases below. The second also decodes each case with scratch and output in one buffer:
 
 - round trips of local binaries, partial instructions and random code ranges, checking that the scratch buffer is cleared;
 - a version 1 member from the released version 1 writer;
@@ -142,4 +155,4 @@ To test other files, pass them as arguments, writing raw images as `FILE:LO:HI`.
 
 It takes the same arguments as `test.py`, also supports `CC=cl`, and tries `compare` on the first input. It runs in about 20 seconds.
 
-`python3 tests/mutate.py` first requires `test.py` to pass. It then removes each check from the two readers, one at a time, and requires `test.py` to fail, which shows that every check has its own test. It takes the same arguments as `test.py` and runs the mutations side by side, in about 20 seconds on a 4-core machine.
+`python3 tests/mutate.py` first requires `test.py` to pass. It then removes each check from the two readers, one at a time, and requires `test.py` to fail, which shows that every check has its own test. It takes the same arguments as `test.py` and runs the mutations side by side, in about half a minute on a 4-core machine.
