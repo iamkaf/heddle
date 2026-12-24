@@ -22,4 +22,20 @@
    and a small call stack. Calls must be serialized. Zero means success. */
 int heddle_decode(const uint8_t *src, uint32_t bytes, uint8_t *dst,
                   uint32_t capacity, uint8_t *scratch, uint32_t available);
+
+/* The same with the state the caller's, so calls may run at once, each with
+   its own: compile unpack.c and unsplit.c with -DHEDDLE_STATE too, which
+   gives heddle_decode_with in place of heddle_decode. The state needs no
+   setting up and carries nothing from one call to the next. */
+typedef struct {
+    uint16_t p[7991];                   /* unpack.c's NPROBS */
+    const uint8_t *in;
+    uint32_t inlen, inpos, range, code;
+    uint8_t *dst, *st[20], *end[20];    /* unsplit.c's */
+    uint32_t o, lim;
+    int failed;
+} heddle_state;
+int heddle_decode_with(heddle_state *state, const uint8_t *src, uint32_t bytes,
+                       uint8_t *dst, uint32_t capacity, uint8_t *scratch,
+                       uint32_t available);
 #endif

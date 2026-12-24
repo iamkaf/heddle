@@ -17,7 +17,8 @@
    checked against the output so far, and every copy stops at size. The
    output buffer is the dictionary, so there is no window to allocate. The
    16 KB of probabilities are static, since a stack that large would need a
-   stack probe. */
+   stack probe. With HEDDLE_STATE they are the caller's, with the rest of
+   the state, and the functions below have _with after their names. */
 
 #include "heddle.h"
 /* MSVC, for the packer: its own words for the same. Clang for Windows
@@ -47,27 +48,49 @@ enum {                         /* offsets into p[], LZMA's probability tables */
     NPROBS = LIT + (0x300 << LC)
 };
 
+/* The state is static, or with HEDDLE_STATE the caller's: then each function
+   that uses it takes h, and these names mean h's. */
+#ifdef HEDDLE_STATE
+#define STATE heddle_state *h  /* as the only parameter, */
+#define STATE_ STATE,          /* or before others */
+#define H h                    /* and the arguments for them */
+#define H_ H,
+#define p h->p
+#define in h->in
+#define inlen h->inlen
+#define inpos h->inpos
+#define range h->range
+#define code h->code
+#define heddle_unpack heddle_unpack_with
+#define heddle_join heddle_join_with
+#define heddle_decode heddle_decode_with
+#else
+#define STATE void
+#define STATE_
+#define H
+#define H_
 static uint16_t p[NPROBS];
 static const uint8_t *in;
 static uint32_t inlen, inpos, range, code;
+#endif
 
 /* Past the end the input reads as zeros, and inpos stops at inlen + 1. */
-static uint32_t next(void)
+static uint32_t next(STATE)
 {
     uint32_t b = inpos < inlen ? in[inpos] : 0;
     inpos += inpos <= inlen;
     return b;
 }
 
-static void norm(void)
+static void norm(STATE)
 {
     if (range < 1u << 24) {
         range <<= 8;
-        code = code << 8 | next();
+        code = code << 8 | next(H);
     }
 }
 
-static unsigned bit(uint16_t *q)
+static unsigned bit(STATE_ uint16_t *q)
 {
     uint32_t bound = (range >> 11) * *q;
     unsigned b = code >= bound;
@@ -80,29 +103,29 @@ static unsigned bit(uint16_t *q)
         range = bound;
         *q += (2048 - *q) >> 5;
     }
-    norm();
+    norm(H);
     return b;
 }
 
 /* n bits, high first, through a tree of probabilities from q[1]. */
-static unsigned tree(uint16_t *q, int n)
+static unsigned tree(STATE_ uint16_t *q, int n)
 {
     unsigned m = 1;
     int i;
 
     for (i = 0; i < n; i++)
-        m = m * 2 + bit(q + m);
+        m = m * 2 + bit(H_ q + m);
     return m - (1u << n);
 }
 
 /* The same, low bit first. */
-static unsigned rtree(uint16_t *q, int n)
+static unsigned rtree(STATE_ uint16_t *q, int n)
 {
     unsigned m = 1, s = 0, b;
     int i;
 
     for (i = 0; i < n; i++) {
-        b = bit(q + m);
+        b = bit(H_ q + m);
         m = m * 2 + b;
         s |= b << i;
     }
@@ -110,16 +133,16 @@ static unsigned rtree(uint16_t *q, int n)
 }
 
 /* A match length less 2: 0 to 271. */
-static unsigned len(uint16_t *q, unsigned ps)
+static unsigned len(STATE_ uint16_t *q, unsigned ps)
 {
-    if (!bit(q))
-        return tree(q + 2 + ps * 8, 3);
-    if (!bit(q + 1))
-        return 8 + tree(q + 130 + ps * 8, 3);
-    return 16 + tree(q + 258, 8);
+    if (!bit(H_ q))
+        return tree(H_ q + 2 + ps * 8, 3);
+    if (!bit(H_ q + 1))
+        return 8 + tree(H_ q + 130 + ps * 8, 3);
+    return 16 + tree(H_ q + 258, 8);
 }
 
-static int expand(const uint8_t *src, uint32_t n, uint8_t *dst, uint32_t size,
+static int expand(STATE_ const uint8_t *src, uint32_t n, uint8_t *dst, uint32_t size,
                   unsigned lc, unsigned lp, unsigned pb)
 {
     uint32_t out = 0, rep[4] = { 0, 0, 0, 0 }, d, i;
@@ -129,13 +152,13 @@ static int expand(const uint8_t *src, uint32_t n, uint8_t *dst, uint32_t size,
     inlen = n;
     inpos = 0;
     range = 0xffffffff;
-    code = next();             /* the first byte is always 0 */
+    code = next(H);            /* the first byte is always 0 */
 #ifdef HEDDLE_CHECKED
     if (code)
         return 1;
 #endif
     for (i = 0; i < 4; i++)
-        code = code << 8 | next();
+        code = code << 8 | next(H);
     for (i = 0; i < NPROBS; i++)
         p[i] = 1024;
 
@@ -145,7 +168,7 @@ static int expand(const uint8_t *src, uint32_t n, uint8_t *dst, uint32_t size,
     while (out < size) {
 #endif
         ps = out & ((1u << pb) - 1);
-        if (!bit(p + IS_MATCH + state * 16 + ps)) {
+        if (!bit(H_ p + IS_MATCH + state * 16 + ps)) {
 #ifdef HEDDLE_CHECKED
             if (out == size)
                 return 1;
@@ -161,7 +184,7 @@ static int expand(const uint8_t *src, uint32_t n, uint8_t *dst, uint32_t size,
                 match <<= 1;
                 was = offs;
                 offs &= match;
-                b = bit(q + offs + was + sym);
+                b = bit(H_ q + offs + was + sym);
                 sym = sym * 2 + b;
                 if (!b)
                     offs ^= was;
@@ -170,34 +193,34 @@ static int expand(const uint8_t *src, uint32_t n, uint8_t *dst, uint32_t size,
             state = state < 4 ? 0 : state < 10 ? state - 3 : state - 6;
             continue;
         }
-        if (bit(p + IS_REP + state)) {
+        if (bit(H_ p + IS_REP + state)) {
             /* A repeated distance, rep[g]; every rep is below out once
                out > 0. None at the start, or after the last byte. */
             if (out - 1 >= size - 1)
                 return 1;
             g = 0;
-            if (bit(p + IS_REP_G0 + state))
-                g = bit(p + IS_REP_G1 + state) ? 2 + bit(p + IS_REP_G2 + state) : 1;
-            else if (!bit(p + IS_REP0_LONG + state * 16 + ps)) {
+            if (bit(H_ p + IS_REP_G0 + state))
+                g = bit(H_ p + IS_REP_G1 + state) ? 2 + bit(H_ p + IS_REP_G2 + state) : 1;
+            else if (!bit(H_ p + IS_REP0_LONG + state * 16 + ps)) {
                 state = state < 7 ? 9 : 11;
                 dst[out] = dst[out - rep[0] - 1];
                 out++;
                 continue;
             }
             d = rep[g];
-            l = len(p + REP_LEN, ps);
+            l = len(H_ p + REP_LEN, ps);
             state = state < 7 ? 8 : 11;
         } else {
             /* A new distance: a 6-bit slot, then its low bits. */
             g = 3;
-            l = len(p + LEN, ps);
+            l = len(H_ p + LEN, ps);
             state = state < 7 ? 7 : 10;
-            d = tree(p + POS_SLOT + (l < 3 ? l : 3) * 64, 6);
+            d = tree(H_ p + POS_SLOT + (l < 3 ? l : 3) * 64, 6);
             if (d >= 4) {
                 unsigned nd = (d >> 1) - 1;
                 uint32_t base = (2 | (d & 1)) << nd;
                 if (d < 14) {
-                    base += rtree(p + POS_SPEC + base - d, (int)nd);
+                    base += rtree(H_ p + POS_SPEC + base - d, (int)nd);
                 } else {
                     for (i = nd - 4; i; i--) {     /* direct bits, at even odds */
                         range >>= 1;
@@ -205,9 +228,9 @@ static int expand(const uint8_t *src, uint32_t n, uint8_t *dst, uint32_t size,
                         d = 0 - (code >> 31);
                         code += range & d;
                         base += (d + 1) << (i + 3);
-                        norm();
+                        norm(H);
                     }
-                    base += rtree(p + ALIGN, 4);
+                    base += rtree(H_ p + ALIGN, 4);
                 }
                 d = base;
             }
@@ -238,13 +261,13 @@ static int expand(const uint8_t *src, uint32_t n, uint8_t *dst, uint32_t size,
 #endif
 }
 
-int heddle_unpack(const uint8_t *src, uint32_t n, uint8_t *dst, uint32_t size)
+int heddle_unpack(STATE_ const uint8_t *src, uint32_t n, uint8_t *dst, uint32_t size)
 {
-    return expand(src, n, dst, size, LC, 0, PB);
+    return expand(H_ src, n, dst, size, LC, 0, PB);
 }
 
 #ifdef HEDDLE_CHECKED
-int heddle_join(uint8_t *, uint32_t, uint8_t *, uint32_t, int);
+int heddle_join(STATE_ uint8_t *, uint32_t, uint8_t *, uint32_t, int);
 
 /* The final image buffer is available until heddle_join runs. Use it for
    the tokenized block so dictionary lookup needs no additional storage. */
@@ -300,7 +323,7 @@ static int opcodes(uint8_t *src, uint32_t n, uint8_t *dst, uint32_t size)
     return out != size;
 }
 
-int heddle_decode(const uint8_t *src, uint32_t bytes, uint8_t *dst,
+int heddle_decode(STATE_ const uint8_t *src, uint32_t bytes, uint8_t *dst,
                   uint32_t capacity, uint8_t *scratch, uint32_t available)
 {
     uint32_t size, need, stored, crc = ~0u;
@@ -331,7 +354,7 @@ int heddle_decode(const uint8_t *src, uint32_t bytes, uint8_t *dst,
     if (~crc != stored)
         return 1;
     if (kind == 'L' || kind == 'S') {
-        if (heddle_unpack(src + 16, bytes - 16, scratch, need))
+        if (heddle_unpack(H_ src + 16, bytes - 16, scratch, need))
             return 1;
     } else {
         uint32_t pos = 16, out = 0;
@@ -350,11 +373,11 @@ int heddle_decode(const uint8_t *src, uint32_t bytes, uint8_t *dst,
                 if (packed < 4)
                     return 1;
                 __builtin_memcpy(&encoded, src + pos, 4);
-                if (encoded > size || expand(src + pos + 4, packed - 4, dst, encoded, 3, 0, 0) ||
+                if (encoded > size || expand(H_ src + pos + 4, packed - 4, dst, encoded, 3, 0, 0) ||
                     opcodes(dst, encoded, scratch + out, raw))
                     return 1;
             } else if (pb > 4 || lp + lc > 3 ||
-                expand(src + pos, packed, scratch + out, raw, lc, lp, pb))
+                expand(H_ src + pos, packed, scratch + out, raw, lc, lp, pb))
                 return 1;
             pos += packed;
             out += raw;
@@ -362,6 +385,22 @@ int heddle_decode(const uint8_t *src, uint32_t bytes, uint8_t *dst,
         if (out != need)
             return 1;
     }
-    return heddle_join(dst, size, scratch, need, kind);
+    return heddle_join(H_ dst, size, scratch, need, kind);
 }
+#endif
+
+#undef STATE                   /* a stub may include this file */
+#undef STATE_
+#undef H
+#undef H_
+#ifdef HEDDLE_STATE
+#undef p
+#undef in
+#undef inlen
+#undef inpos
+#undef range
+#undef code
+#undef heddle_unpack
+#undef heddle_join
+#undef heddle_decode
 #endif

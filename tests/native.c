@@ -1,5 +1,6 @@
 /* Run a batch of independent cases. Exact allocations give ASan red zones
-   at the end of each caller buffer, including for undersized buffers. */
+   at the end of each caller buffer, including for undersized buffers. With
+   HEDDLE_STATE the decoder's state is allocated too, and starts dirty. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,7 +29,16 @@ int main(void)
             return 2;
         read_bytes(in, h[0]);
         memset(tmp, 0xac, h[2]);
+#ifdef HEDDLE_STATE
+        heddle_state *state = malloc(sizeof *state);
+        if (!state)
+            return 2;
+        memset(state, 0xac, sizeof *state);
+        int err = heddle_decode_with(state, in, h[0], dst, h[1], tmp, h[2]);
+        free(state);
+#else
         int err = heddle_decode(in, h[0], dst, h[1], tmp, h[2]);
+#endif
         if (h[3] == 0) {
             read_bytes(expected, h[1]);
             if (err || memcmp(expected, dst, h[1])) {

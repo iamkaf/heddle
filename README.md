@@ -22,10 +22,11 @@ On the four Unix programs, BCJ2 already gets most of the gain. On `true`, Heddle
 | 7-Zip BCJ2 | 1,365 | 1,043 | 2,408 |
 | Heddle, trusted raw path | 1,365 | 1,418 | 2,783 |
 | Heddle, checked member | 2,473 | 1,721 | 4,194 |
+| Heddle, checked member, caller's state | 2,526 | 1,715 | 4,241 |
 
 Every column uses the same inputs. The game core is the raw image of Pinion commit c00684d, with its code at file offsets [8192, 1250955). The other five are fixed programs from a private corpus. Sizes cover the whole input file. Heddle filters only the .text section (for the raw image, the linked code range), while BCJ and BCJ2 scan the whole file. Plain LZMA, x86 BCJ and Heddle use Python's liblzma with raw LZMA1, an 8 MiB dictionary and nice length 96. That is the default profile, and the core uses it too. BCJ2 is 7-Zip 26.04 with three LZMA streams at the same settings plus a range-coded control stream, and its size is the packed size 7-Zip reports. Container headers are left out: a Heddle member adds a 16-byte header on top. The nine-byte headers of a member's blocks are part of the payload, so they are counted.
 
-Decoder sizes are for x86-64, built with GCC 16.2 using `-Os -ffreestanding -fno-asynchronous-unwind-tables`, and count code plus read-only data. Heddle's rows compile `unpack.c` and `unsplit.c` without and with `HEDDLE_CHECKED`. The checked build is bigger mainly because its `unpack.c` also handles the member header, checksum, blocks and dictionary, and applies the whole-stream rule (FORMAT.md). The XZ 5.8.2 figure covers the standalone decode entry point, the shared x86 conversion routine and its mask table. The 7-Zip 26.01 figure covers `Bcj2Dec_Init` and `Bcj2Dec_Decode`. Both were measured once from source and paired with Heddle's trusted LZMA decoder for comparison. A real BCJ2 integration would also need storage and dispatch for its multiple streams.
+Decoder sizes are for x86-64, built with GCC 16.2 using `-Os -ffreestanding -fno-asynchronous-unwind-tables`, and count code plus read-only data. Heddle's rows compile `unpack.c` and `unsplit.c` without and with `HEDDLE_CHECKED`, and the last adds `HEDDLE_STATE` ([Decode on several threads](#decode-on-several-threads)). The checked build is bigger mainly because its `unpack.c` also handles the member header, checksum, blocks and dictionary, and applies the whole-stream rule (FORMAT.md). The XZ 5.8.2 figure covers the standalone decode entry point, the shared x86 conversion routine and its mask table. The 7-Zip 26.01 figure covers `Bcj2Dec_Init` and `Bcj2Dec_Decode`. Both were measured once from source and paired with Heddle's trusted LZMA decoder for comparison. A real BCJ2 integration would also need storage and dispatch for its multiple streams.
 
 ## Try a file
 
@@ -87,7 +88,23 @@ int restore(const uint8_t *member, uint32_t member_bytes,
 
 To size the buffers, read the member's 16-byte header first. Its first four bytes are a tag naming the layout. Version 2 writes `HDS2` for a single LZMA stream, `HDB2` for independently compressed blocks, and `HDX2` for blocks whose consecutive long conditional branch targets are XORed. Version 2 readers also read version 1's `HDL1`. The little-endian u32s at offsets 4 and 8 give the output size and the scratch size. Check both against your application's memory budget before allocating, and pass each buffer's real capacity. On success the decoder clears the part of the scratch buffer it used. For a dictionary block, the decoder briefly uses the output buffer to hold the block's intermediate bytes before it rebuilds the fields. [FORMAT.md](FORMAT.md) documents the full layout, the size limits and the rule both readers use to accept an LZMA stream.
 
-Peak memory is the member, the output and the scratch buffer, plus 16,406 bytes of static decoder state (measured on x86-64) and a small stack. Scratch is usually the image size plus 84 bytes, plus padding for at most one partial instruction. The three buffers must not overlap, and calls must not run concurrently. All stored sizes are 32-bit. The CRC-32 catches accidental damage, and the checked decoder also checks every stream boundary independently of the CRC. Builds without `HEDDLE_CHECKED` instead expose the low-level routines `heddle_unpack` and `heddle_unsplit`, for stubs that decode trusted, already verified streams. Every stream either reads, a member's or an embedder's own, keeps its match distances inside the 8 MiB window, `HEDDLE_WINDOW_BITS` in `heddle.h`: the C packer's encoder never writes a wider one, whatever window it is asked for, and `heddle.WINDOW` is the same number, read from that header.
+Peak memory is the member, the output and the scratch buffer, plus 16,406 bytes of static decoder state (measured on x86-64) and a small stack. Scratch is usually the image size plus 84 bytes, plus padding for at most one partial instruction. The three buffers must not overlap, and calls to `heddle_decode` must not run concurrently. All stored sizes are 32-bit. The CRC-32 catches accidental damage, and the checked decoder also checks every stream boundary independently of the CRC. Builds without `HEDDLE_CHECKED` instead expose the low-level routines `heddle_unpack` and `heddle_unsplit`, for stubs that decode trusted, already verified streams. Every stream either reads, a member's or an embedder's own, keeps its match distances inside the 8 MiB window, `HEDDLE_WINDOW_BITS` in `heddle.h`: the C packer's encoder never writes a wider one, whatever window it is asked for, and `heddle.WINDOW` is the same number, read from that header.
+
+### Decode on several threads
+
+Define `HEDDLE_STATE` as well when you compile `unpack.c` and `unsplit.c`. They then hold no static state and give `heddle_decode_with`, which takes the state from you, in place of `heddle_decode`. Give each thread a `heddle_state` of its own:
+
+```sh
+cc -std=c11 -Os -ffreestanding -DHEDDLE_CHECKED -DHEDDLE_STATE -c unpack.c unsplit.c
+```
+
+```c
+heddle_state state;             /* 16 KB: on the stack, or wherever you like */
+int damaged = heddle_decode_with(&state, member, member_bytes, image, image_capacity,
+                                 scratch, scratch_capacity);
+```
+
+The state needs no setting up and can be used again for the next member. Without `HEDDLE_STATE` you get the smaller static decoder, `heddle_decode`.
 
 ## Why the transform works
 
@@ -101,12 +118,14 @@ Heddle builds on earlier work. BCJ converts branch targets, BCJ2 moves branch op
 
 ## Run the tests
 
-`CC=clang python3 test.py` builds the decoder with AddressSanitizer and UndefinedBehaviorSanitizer and runs it on:
+`CC=clang python3 test.py` builds the decoder with AddressSanitizer and UndefinedBehaviorSanitizer, with static state and with the caller's, and runs both on:
 
 - round trips of local binaries, partial instructions and random code ranges, checking that the scratch buffer is cleared;
 - a version 1 member from the released version 1 writer;
 - damaged members, invalid sizes and malformed inner streams, with their checksums recomputed. Every damaged member must get the same verdict from the Python and C readers;
 - exact LZMA symbol sequences from `tests/lzma1.py`, covering both sides of the whole-stream rule.
+
+It then decodes several members at once with `tests/threads.c`, under ThreadSanitizer when `CC` is Clang.
 
 It also runs `split.check`, the round trip an embedder can run as it packs: the embedder's own program on the member, here `tests/unpacked.c`, compiled for this machine with `$CC`, or with GCC when `CC` is unset (Clang on Windows), must give back the image and leave the scratch buffer clear.
 

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import heddle
@@ -57,6 +58,8 @@ def same(member):
 def valid(data, bounds):
     member = heddle.pack(data, bounds)
     assert heddle.unpack(member) == data
+    if len(data) > 64:
+        pairs.append((member, data))
     need, = struct.unpack_from("<I", member, 8)
     case(member, len(data), need, 0, data)
     if member[:3] != b"HDS":
@@ -64,7 +67,7 @@ def valid(data, bounds):
     return member, need
 
 
-grouped = []
+grouped, pairs = [], []
 
 
 for name in sys.argv[1:] or ["/usr/bin/true", "/usr/bin/ls", "/usr/bin/sed", "/usr/bin/xz"]:
@@ -442,18 +445,45 @@ for i in range(1000):
         payload = bytearray(member[16:])
         payload[rng.randrange(len(payload))] ^= rng.randint(1, 255)
     same(frame(payload, len(data), need))
-with tempfile.TemporaryDirectory() as tmp:
-    exe = Path(tmp) / "test"
+def build(tmp, test, sanitizers, *defines):
+    """tests/<test>.c and the decoder, in a directory of its own under tmp."""
+    out = Path(tmp) / "-".join((test, *defines))
+    out.mkdir()
+    exe = out / "test"
     cc = os.environ.get("CC", "cc")
-    if Path(cc).stem.lower() == "cl":   # MSVC, with its AddressSanitizer
-        subprocess.run([cc, "/nologo", "/std:c11", "/O1", "/Zi", "/DHEDDLE_CHECKED", "/fsanitize=address", "/W4",
-                        "/WX", "tests/native.c", "unpack.c", "unsplit.c", f"/Fo{tmp}\\", f"/Fd{tmp}\\", f"/Fe{exe}"],
-                       check=True)
+    if Path(cc).stem.lower() == "cl":   # MSVC, which has only the AddressSanitizer
+        flags = ["/fsanitize=address"] if "address" in sanitizers else []
+        subprocess.run([cc, "/nologo", "/std:c11", "/O1", "/Zi", "/DHEDDLE_CHECKED", *(f"/D{d}" for d in defines),
+                        *flags, "/W4", "/WX", f"tests/{test}.c", "unpack.c", "unsplit.c",
+                        f"/Fo{out}\\", f"/Fd{out}\\", f"/Fe{exe}"], check=True)
     else:
-        subprocess.run([cc, "-std=c11", "-O1", "-g", "-DHEDDLE_CHECKED", "-fsanitize=address,undefined",
-                        "-fno-sanitize-recover=all", "-Wall", "-Wextra", "-Werror", "tests/native.c",
-                        "unpack.c", "unsplit.c", "-o", exe], check=True)
-    subprocess.run([exe], input=cases, check=True)
+        flags = [f"-fsanitize={sanitizers}", "-fno-sanitize-recover=all"] if sanitizers else []
+        subprocess.run([cc, "-std=c11", "-O1", "-g", "-DHEDDLE_CHECKED", *(f"-D{d}" for d in defines),
+                        *flags, "-Wall", "-Wextra", "-Werror", f"tests/{test}.c", "unpack.c", "unsplit.c",
+                        "-pthread", "-o", exe], check=True)
+    return exe
+
+
+def native(tmp, *defines):
+    subprocess.run([build(tmp, "native", "address,undefined", *defines)], input=cases, check=True)
+
+
+def threads(tmp):
+    """Members decoded at once, two threads to each, under Clang's
+    ThreadSanitizer (GCC's stops at start-up on some kernels)."""
+    files = []
+    for i, contents in enumerate([v1, (fixtures / "v1.bin").read_bytes(),
+                                  *(x for pair in pairs[:4] for x in pair)]):
+        files.append(Path(tmp) / str(i))
+        files[-1].write_bytes(contents)
+    cc = os.environ.get("CC", "cc")
+    clang = Path(cc).stem.lower() != "cl" and b"clang" in subprocess.run([cc, "--version"], capture_output=True).stdout
+    subprocess.run([build(tmp, "threads", "thread" if clang else "", "HEDDLE_STATE"), *files], check=True)
+
+
+with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor() as pool:
+    for run in [pool.submit(native, tmp), pool.submit(native, tmp, "HEDDLE_STATE"), pool.submit(threads, tmp)]:
+        run.result()
 print(f"{count} native decoder cases passed")
 
 # split.check, the round trip an embedder runs as it packs: a native checker

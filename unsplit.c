@@ -53,6 +53,24 @@ static const uint8_t order[NS] BYTES = {
     S_SIB, S_J8, S_D8, S_D8L, S_D8S, S_D32, S_D32S, S_D32L, S_RIP, S_ISH, S_I8, S_I32, S_IMR, S_I64, S_JCC, S_JMP, S_CALL, S_MOV, S_OP
 };
 
+/* The state is static, or with HEDDLE_STATE the caller's, as in unpack.c. */
+#ifdef HEDDLE_STATE
+#ifndef HEDDLE_CHECKED
+#error "HEDDLE_STATE needs HEDDLE_CHECKED"
+#endif
+#include "heddle.h"
+#define STATE_ heddle_state *h,
+#define H_ h,
+#define dst h->dst
+#define st h->st
+#define o h->o
+#define lim h->lim
+#define end h->end
+#define failed h->failed
+#define heddle_join heddle_join_with
+#else
+#define STATE_
+#define H_
 static uint8_t *dst, *st[NS + 1];     /* the streams, then the data */
 static uint32_t o, lim;
 
@@ -60,10 +78,11 @@ static uint32_t o, lim;
 static uint8_t *end[NS + 1];
 static int failed;
 #endif
+#endif
 
 /* Moves the next n bytes of stream s to the program, as far as lim, and
    gives the last; each byte read from a stream is left zero. */
-__attribute__((noinline)) static unsigned take(unsigned s, unsigned n)
+__attribute__((noinline)) static unsigned take(STATE_ unsigned s, unsigned n)
 {
     unsigned b = 0;
 
@@ -84,7 +103,7 @@ __attribute__((noinline)) static unsigned take(unsigned s, unsigned n)
 }
 
 #ifdef HEDDLE_CHECKED
-int heddle_join(uint8_t *to, uint32_t n, uint8_t *src, uint32_t size, int kind)
+int heddle_join(STATE_ uint8_t *to, uint32_t n, uint8_t *src, uint32_t size, int kind)
 #else
 void heddle_unsplit(uint8_t *to, uint32_t n, uint8_t *src)
 #endif
@@ -147,11 +166,11 @@ void heddle_unsplit(uint8_t *to, uint32_t n, uint8_t *src)
 #endif
     st[NS] = p;
     lim = hi;
-    take(NS, lo);                      /* the data before the code */
+    take(H_ NS, lo);                   /* the data before the code */
     while (o < hi) {
         at = p66 = w = m = 0;
         for (;;) {                     /* the prefixes, then the opcode */
-            op = take(S_OP, 1);
+            op = take(H_ S_OP, 1);
             if (op != 0x66 && op != 0x67 && op != 0xF2 && op != 0xF3 && op != 0xF0
                 && op != 0x2E && op != 0x3E && op != 0x26 && op != 0x64 && op != 0x65
                 && op != 0x36)
@@ -160,35 +179,35 @@ void heddle_unsplit(uint8_t *to, uint32_t n, uint8_t *src)
         }
         if ((op & 0xF0) == 0x40) {     /* REX */
             w = op & 8;
-            op = take(S_OP, 1);
+            op = take(H_ S_OP, 1);
         }
         esc = op == 0x0F;
         if (esc) {
-            op = take(S_OP, 1);
+            op = take(H_ S_OP, 1);
             if (op == 0x38 || op == 0x3A) {
                 code = op == 0x3A ? 9 : 8;
-                take(S_OP, 1);
+                take(H_ S_OP, 1);
             } else
                 code = (two[op >> 1] >> (op & 1) * 4) & 15;
         } else
             code = (one[op >> 1] >> (op & 1) * 4) & 15;
         if (code & 8) {                /* ModRM, SIB and displacement */
-            m = take(S_OP, 1);
+            m = take(H_ S_OP, 1);
             if (m >> 6 != 3) {
                 s = op == 0x8D ? 2 : 0; /* LEA's, and those off the stack pointer: apart */
                 if ((m & 7) == 4) {
-                    k = take(S_SIB, 1) & 7;
+                    k = take(H_ S_SIB, 1) & 7;
                     s = s ? s : k == 4;
                     if (k == 5 && m >> 6 == 0)
-                        take(S_D32, 4);
+                        take(H_ S_D32, 4);
                 } else if ((m & 0xC7) == 5) {
                     at = o + 1;
-                    take(S_RIP, 4);
+                    take(H_ S_RIP, 4);
                 }
                 if (m >> 6 == 1)
-                    take(S_D8 + s, 1);
+                    take(H_ S_D8 + s, 1);
                 else if (m >> 6 == 2)
-                    take(S_D32 + s, 4);
+                    take(H_ S_D32 + s, 4);
             }
         }
         code &= 7;                     /* the immediate or distance */
@@ -209,7 +228,7 @@ void heddle_unsplit(uint8_t *to, uint32_t n, uint8_t *src)
         else if (code == 6)
             s = S_JMP;
         if (code)
-            take(s, k);
+            take(H_ s, k);
         /* A call's or a conditional jump's target, or a RIP-relative
            address, back to a distance from the instruction's end. */
 #ifdef HEDDLE_CHECKED
@@ -224,7 +243,7 @@ void heddle_unsplit(uint8_t *to, uint32_t n, uint8_t *src)
     }
     o = hi;                            /* and after it */
     lim = n;
-    take(NS, n - hi);
+    take(H_ NS, n - hi);
 #ifdef HEDDLE_CHECKED
     for (i = 0; i <= NS; i++)
         if (st[i] != end[i])
@@ -232,3 +251,15 @@ void heddle_unsplit(uint8_t *to, uint32_t n, uint8_t *src)
     return failed;
 #endif
 }
+
+#undef STATE_                         /* a stub may include this file */
+#undef H_
+#ifdef HEDDLE_STATE
+#undef dst
+#undef st
+#undef o
+#undef lim
+#undef end
+#undef failed
+#undef heddle_join
+#endif
