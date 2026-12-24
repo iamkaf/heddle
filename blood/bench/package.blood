@@ -1,0 +1,7 @@
+/// The Blood side of the in-process benchmark; bench.c says what it prints.
+Package {
+    name: "heddle.bench"
+    src: "."
+    entry: "heddle.bench.main"
+    deps: [Dep { name: "heddle" }, Dep { name: "heddle.reader" }]
+}

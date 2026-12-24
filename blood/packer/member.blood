@@ -1,0 +1,195 @@
+/// The member (FORMAT.md): the cheapest way to cut the fields into LZMA streams.
+namespace heddle
+
+/// A candidate block: streams `start` to `stop` (exclusive) with one set of LZMA properties. The
+/// header goes with the first stream, and stream 19 is the data.
+@derive(Copy)
+struct Group { start: u64, stop: u64, props: heddle.reader.Props }
+
+const PARTS: u64 = 20
+
+/// In order of increasing `stop`, as `cheapest_path` needs them. The packers' output depends on
+/// this list, so it is pack.c's to the row.
+const GROUPS: [(u64, u64, u32, u32, u32); 21] = [
+    (0, 1, 0, 0, 1), (1, 2, 3, 0, 0), (2, 5, 0, 0, 0), (5, 9, 0, 2, 2),
+    (0, 9, 0, 0, 2),
+    (0, 11, 0, 0, 2), (9, 11, 0, 0, 0),
+    (0, 14, 0, 0, 2), (0, 14, 0, 0, 0),
+    (9, 18, 1, 2, 2), (11, 18, 1, 2, 2), (11, 18, 0, 1, 2), (14, 18, 0, 1, 2),
+    (18, 19, 3, 0, 0),
+    (19, 20, 0, 1, 2), (19, 20, 0, 1, 1), (19, 20, 3, 0, 1),
+    (19, 20, 3, 0, 3), (19, 20, 2, 0, 1),
+    (0, 20, 0, 0, 0), (0, 20, 2, 0, 0),
+]
+
+/// What a candidate compresses: a range of the fields, the same with the JCC targets XORed, or
+/// the opcode dictionary.
+@derive(Copy, Eq)
+enum Source { Plain, Xored, Dictionary }
+
+@derive(Copy)
+struct Candidate { group: Group, source: Source, from: u64, to: u64 }
+
+fn Candidate.size(c: Candidate) -> u64 { c.to - c.from }
+
+/// The fields with each conditional target XORed with the one before, up to the OP stream.
+fn xor_targets(fields: Fields) -> std.bytes.Bytes {
+    let from = fields.starts[heddle.reader.JCC]
+    let to = fields.starts[heddle.reader.JCC + 1]
+    if from == to { return std.bytes.Bytes.new() }
+    let out = std.bytes.Bytes.with_capacity(fields.starts[heddle.reader.OP])
+    out.push_bytes(fields.bytes.view_range(0, fields.starts[heddle.reader.OP]))
+    let previous: u32 = 0
+    let at = from
+    while at < to {
+        let target = std.bytes.load_u32_le(fields.bytes.view_of(), at)
+        out.put_u32_le(at, target ^ previous)
+        previous = target
+        at += 4
+    }
+    out
+}
+
+/// The candidates a cheapest path to each part can end with, and what each costs.
+@derive(Copy)
+struct Step { candidate: u64, cost: u64 }
+
+/// The cheapest candidates that cover every part, with their block headers, in order; an empty
+/// range costs nothing. Gives the cost too.
+fn cheapest_path(candidates: Vec<Candidate>, streams: Vec<std.bytes.Bytes>) -> (Vec<u64>, u64) {
+    let best: [Option<Step>; 21] = [.None; 21]
+    for i in 1..candidates.len() {      // the first is the solid stream, not a block
+        let c = candidates[i]
+        let before: u64 = 0
+        if c.group.start != 0 {
+            let .Some(step) = best[c.group.start] else { continue }
+            before = step.cost
+        }
+        let packed = streams[i].len() + (if c.source is .Dictionary { 4 } else { 0 })
+        if packed > 0xffff_ffff { continue }
+        let cost = before + (if c.size() == 0 { 0 } else { 9 + packed })
+        let better = match best[c.group.stop] { .Some(step) => cost < step.cost, .None => true }
+        if better { best[c.group.stop] = .Some(Step { candidate: i, cost }) }
+    }
+    let path: Vec<u64> = []
+    let .Some(last) = best[PARTS] else { return (path, 0) }
+    let part = PARTS
+    while part != 0 {
+        let .Some(step) = best[part] else { return (Vec.new(), 0) }
+        path.push(step.candidate)
+        part = candidates[step.candidate].group.start
+    }
+    path.reverse()
+    (path, last.cost)
+}
+
+/// The member of the fields of an image of `size` bytes. The candidates are compressed side by
+/// side.
+fn build_member(fields: Fields, size: u64, setting: Setting) -> std.bytes.Bytes
+    needs { Sdk, std.tasks.Tasks } fails { Error } {
+    let bytes = fields.bytes.view_of()
+    if bytes.len > 0xffff_ffff { fail Error.ImageTooLarge }
+    let xored = std.bytes.Bytes.new()
+    let dictionary = std.bytes.Bytes.new()
+    let solid = Group { start: 0, stop: PARTS, props: heddle.reader.SOLID }
+    let candidates: Vec<Candidate> = [Candidate { group: solid, source: .Plain, from: 0, to: bytes.len }]
+    if bytes.len >= 1024 {
+        xored = xor_targets(fields)
+        dictionary = encode_dictionary(fields.ops(), fields.tokens)
+        for (start, stop, lc, lp, pb) in GROUPS {
+            if start == 0 && stop == PARTS && bytes.len > 65536 { continue }
+            let group = Group { start, stop, props: heddle.reader.Props { lc, lp, pb } }
+            let from = if start == 0 { 0 } else { fields.starts[start] }
+            let to = if stop == PARTS { bytes.len } else { fields.starts[stop] }
+            candidates.push(Candidate { group, source: .Plain, from, to })
+            if !xored.is_empty() && start <= heddle.reader.JCC && heddle.reader.JCC < stop && stop <= heddle.reader.OP {
+                candidates.push(Candidate { group, source: .Xored, from, to })
+            } else if start == heddle.reader.OP && !dictionary.is_empty() && dictionary.len() <= size {
+                candidates.push(Candidate { group, source: .Dictionary, from: 0, to: dictionary.len() })
+            }
+        }
+    }
+    // The largest first: those that need the most memory run beside each other least, and none is
+    // left to finish alone.
+    let queue: Vec<u64> = Vec.with_capacity(candidates.len())
+    for i in 0..candidates.len() { queue.push(i) }
+    std.slice.sort_by(mut queue.view_of_mut(), { (a: u64, b: u64) -> Ordering => candidates[b].size().cmp(candidates[a].size()) })
+    let packed = std.tasks.par_map_dynamic(queue.view_of(), 1, { (i: u64) -> Result<std.bytes.Bytes, Error> =>
+        let c = candidates[i]
+        let input: [u8] = match c.source { .Plain => bytes, .Xored => xored.view_of(), .Dictionary => dictionary.view_of() }
+        if c.size() == 0 { Result.Ok(std.bytes.Bytes.new()) } else { try compress(input[c.from..c.to], c.group.props, setting) }
+    })
+    let streams: Vec<std.bytes.Bytes> = []
+    for _ in candidates { streams.push(std.bytes.Bytes.new()) }
+    let done: u64 = 0
+    for stream in move packed {
+        match move stream {
+            .Ok(s) => streams[queue[done]] = move s,
+            .Err(e) => fail e,
+        }
+        done += 1
+    }
+
+    let (path, cost) = cheapest_path(candidates, streams)
+    let blocks = !path.is_empty() && cost < streams[0].len()
+    let tag = "HDS2"
+    let payload = std.bytes.Bytes.new()
+    if blocks {
+        tag = "HDB2"
+        for i in path {
+            let c = candidates[i]
+            if c.size() == 0 { continue }
+            if c.source is .Xored { tag = "HDX2" }
+            let table = c.source is .Dictionary
+            payload.push_byte(if table { heddle.reader.DICTIONARY_BLOCK } else { c.group.props.to_byte() })
+            payload.push_u32_le((streams[i].len() + (if table { 4 } else { 0 })).to_u32())
+            payload.push_u32_le(if table { fields.ops().len.to_u32() } else { c.size().to_u32() })
+            if table { payload.push_u32_le(dictionary.len().to_u32()) }
+            payload.push_bytes(streams[i].view_of())
+        }
+    } else {
+        payload.push_bytes(streams[0].view_of())
+    }
+    if payload.len() > 0xffff_ffff - heddle.reader.HEADER_BYTES { fail Error.MemberTooLarge }
+    let out = std.bytes.Bytes.with_capacity(heddle.reader.HEADER_BYTES + payload.len())
+    out.push_str(tag)
+    out.push_u32_le(size.to_u32())
+    out.push_u32_le(bytes.len.to_u32())
+    out.push_u32_le(std.hash.crc32_from(std.hash.crc32(out.view_of()), payload.view_of()))
+    out.push_bytes(payload.view_of())
+    out
+}
+
+/// The member of `image`, which the reader has made `image` from again.
+pub fn pack(image: [u8], code: Range, setting: Setting) -> std.bytes.Bytes
+    needs { Sdk, std.tasks.Tasks } fails { Error } {
+    let fields = split(image, code)?
+    let member = build_member(fields, image.len, setting)?
+    let restored = std.bytes.Bytes.zeroed(image.len)
+    let scratch = std.bytes.Bytes.zeroed(fields.bytes.len())
+    try {
+        heddle.reader.decode(member.view_of(), mut restored.slice_mut(0, image.len), mut scratch.slice_mut(0, scratch.len()))?
+    } catch { heddle.reader.Refused {} => fail Error.MemberDiffers }
+    if !std.bytes.eq(restored.view_of(), image) { fail Error.MemberDiffers }
+    member
+}
+
+/// The filter alone, for a packer that compresses elsewhere: a u32, the length of the fields,
+/// the fields, then the opcode dictionary, empty when no form repeats. The reader has made
+/// `image` from the fields again.
+pub fn pack_fields(image: [u8], code: Range) -> std.bytes.Bytes fails { Error } {
+    let fields = split(image, code)?
+    let size = fields.bytes.len()
+    if size > 0xffff_ffff { fail Error.ImageTooLarge }
+    let restored = std.bytes.Bytes.zeroed(image.len)
+    let scratch = fields.bytes.clone()
+    try {
+        heddle.reader.unsplit(mut restored.slice_mut(0, image.len), mut scratch.slice_mut(0, size), .Solid)?
+    } catch { heddle.reader.Refused {} => fail Error.FieldsDiffer }
+    if !std.bytes.eq(restored.view_of(), image) { fail Error.FieldsDiffer }
+    let out = std.bytes.Bytes.with_capacity(4 + size)
+    out.push_u32_le(size.to_u32())
+    out.push_bytes(fields.bytes.view_of())
+    out.push_bytes(encode_dictionary(fields.ops(), fields.tokens).view_of())
+    out
+}

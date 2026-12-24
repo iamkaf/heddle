@@ -1,0 +1,173 @@
+/// Puts each instruction's fields back together.
+namespace heddle.reader
+
+/// The reader's place: how much of each stream is left, and of the image. A stream that runs
+/// out sets `short`, which is looked at once an instruction.
+priv struct Join {
+    at: [u64; 19],
+    end: [u64; 19],
+    out: u64,
+    limit: u64,
+    short: bool,
+}
+
+/// Moves the next `n` bytes of `stream` to the image, as far as the code's end, and leaves them
+/// zero. Gives a single byte's value: the walker looks at no others.
+priv fn Join.take(mut j: Join, mut src: [u8], mut image: [u8], stream: u64, n: u64) -> u8 {
+    let from = j.at[stream]
+    if j.end[stream] - from < n {
+        j.short = true
+        return 0
+    }
+    j.at[stream] = from + n
+    if n == 4 && j.out + 4 <= j.limit {
+        let word = std.bytes.load_u32_le(src, from)
+        store_u32(mut image, j.out, word)
+        store_u32(mut src, from, 0)
+        j.out += 4
+        return 0
+    }
+    let last: u8 = 0
+    for i in 0..n {
+        last = src[from + i]
+        src[from + i] = 0
+        if j.out < j.limit { image[j.out] = last }
+        j.out += 1
+    }
+    last
+}
+
+/// Undoes HDX2's XOR of each conditional target with the one before.
+priv fn restore_targets(mut stream: [u8]) fails { Refused } {
+    if stream.len % 4 != 0 { fail Refused {} }
+    let previous: u32 = 0
+    let i: u64 = 0
+    while i < stream.len {
+        previous = previous ^ std.bytes.load_u32_le(stream, i)
+        store_u32(mut stream, i, previous)
+        i += 4
+    }
+}
+
+fn store_u32(mut d: [u8], at: u64, v: u32) {
+    d[at + 3] = (v >> 24).to_u8()       // first, so that one bounds check covers all four
+    d[at + 2] = (v >> 16 & 0xff).to_u8()
+    d[at + 1] = (v >> 8 & 0xff).to_u8()
+    d[at] = (v & 0xff).to_u8()
+}
+
+/// Makes `image` from exactly its fields, and zeroes them.
+pub fn unsplit(mut image: [u8], mut fields: [u8], layout: Layout) fails { Refused } {
+    let legacy = layout is .Version1
+    let streams: u64 = if legacy { STREAMS - 1 } else { STREAMS }
+    let pos = 8 + 4 * streams
+    if fields.len < pos || image.len > MAX_IMAGE { fail Refused {} }
+    let lo = std.bytes.load_u32_le(fields, 0).to_u64()
+    let hi = std.bytes.load_u32_le(fields, 4).to_u64()
+    let j = Join { at: [0; 19], end: [0; 19], out: lo, limit: hi, short: false }
+    for i in 0..streams {
+        let length = std.bytes.load_u32_le(fields, 8 + 4 * i).to_u64()
+        if length > fields.len - pos { fail Refused {} }
+        let stream = if legacy { VERSION_1[i].to_u64() } else { i }
+        j.at[stream] = pos
+        j.end[stream] = pos + length
+        if layout is .XorBlocks && stream == JCC { restore_targets(mut fields[pos..pos + length])? }
+        pos += length
+    }
+    if lo > hi || hi > image.len || fields.len - pos != image.len - (hi - lo) { fail Refused {} }
+    for i in 0..8 + 4 * streams { fields[i] = 0 }
+
+    // The data on both sides of the code.
+    let _ = std.slice.copy_bytes(mut image[0..lo], fields[pos..pos + lo])
+    let _ = std.slice.copy_bytes(mut image[hi..], fields[pos + lo..])
+    std.slice.fill(mut fields[pos..], 0u8)
+
+    while j.out < hi {
+        let relative = j.walk(mut fields, mut image, legacy)
+        if j.short { fail Refused {} }
+        // A call's or a conditional jump's target, or a RIP-relative address, back to a
+        // distance from the instruction's end.
+        if relative is .Some(at) && j.out <= hi {
+            store_u32(mut image, at, wrapping_sub(std.bytes.load_u32_le(image, at), j.out.to_u32()))
+        }
+    }
+    for i in 0..STREAMS {
+        if j.at[i] != j.end[i] { fail Refused {} }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn wrapping_sub(a: u32, b: u32) -> u32 { a - b }
+
+/// Walks one instruction, deciding from the bytes already restored which stream the next ones
+/// are in, as the packer's walker did. Gives where its call, conditional jump or RIP-relative
+/// field is, if it has one. Version 1 has no stream of its own for the immediate of opcode C7.
+priv fn Join.walk(mut j: Join, mut src: [u8], mut image: [u8], legacy: bool) -> Option<u64> {
+    let relative: Option<u64> = .None
+    let narrow = false
+    let op = j.take(mut src, mut image, OP, 1)
+    while is_prefix(op) {
+        narrow = narrow || op == 0x66
+        op = j.take(mut src, mut image, OP, 1)
+    }
+    let wide = false
+    if op & 0xf0 == 0x40 {              // REX
+        wide = op & 8 != 0
+        op = j.take(mut src, mut image, OP, 1)
+    }
+    let escaped = op == 0x0f
+    if escaped { op = j.take(mut src, mut image, OP, 1) }
+    let kind: u8 = 0
+    if escaped && (op == 0x38 || op == 0x3a) {
+        kind = if op == 0x3a { MODRM | IMM8 } else { MODRM }
+        let _ = j.take(mut src, mut image, OP, 1)
+    } else {
+        kind = operands(op, escaped)
+    }
+    let modrm: u8 = 0
+    if kind & MODRM != 0 {
+        modrm = j.take(mut src, mut image, OP, 1)
+        let mode = modrm >> 6
+        if mode != 3 {
+            let stack = false
+            if modrm & 7 == 4 {
+                let base = j.take(mut src, mut image, SIB, 1) & 7
+                stack = base == 4
+                if base == 5 && mode == 0 { let _ = j.take(mut src, mut image, D32, 4) }
+            } else if modrm & 0xc7 == 5 {
+                relative = .Some(j.out)
+                let _ = j.take(mut src, mut image, RIP, 4)
+            }
+            // LEA's displacements apart, and those off the stack pointer.
+            let lea = op == 0x8d
+            if mode == 1 {
+                let _ = j.take(mut src, mut image, if lea { D8L } else if stack { D8S } else { D8 }, 1)
+            } else if mode == 2 {
+                let _ = j.take(mut src, mut image, if lea { D32L } else if stack { D32S } else { D32 }, 4)
+            }
+        }
+    }
+    kind = kind & 7
+    if kind == IMM_TEST { kind = if modrm >> 3 & 6 != 0 { 0 } else if op == 0xf6 { IMM8 } else { IMM32 } }
+    if kind == 0 { return relative }
+
+    // The immediate or distance.
+    let size: u64 = if narrow { 2 } else { 4 }
+    let stream = I32
+    if kind == IMM8 || kind == REL8 {
+        size = 1
+        stream = if kind == REL8 { J8 } else if op & 0xfe == 0xc0 { ISH } else { I8 }
+    } else if kind == IMM32 {
+        if op == 0xc7 && !legacy { stream = MOV }
+    } else if kind == IMM64 {
+        stream = if wide { I64 } else { IMR }
+        if wide { size = 8 }
+    } else {
+        size = 4
+        stream = if kind == REL32_CALL { CALL } else if escaped { JCC } else { JMP }
+        if stream != JMP { relative = .Some(j.out) }
+    }
+    let _ = j.take(mut src, mut image, stream, size)
+    relative
+}

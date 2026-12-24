@@ -1,0 +1,109 @@
+/// What follows each x86-64 opcode, and the streams its fields go to.
+namespace heddle.reader
+
+// The streams, in version 2's wire order.
+pub const SIB: u64 = 0
+pub const J8: u64 = 1
+pub const D8: u64 = 2
+pub const D8L: u64 = 3
+pub const D8S: u64 = 4
+pub const D32: u64 = 5
+pub const D32S: u64 = 6
+pub const D32L: u64 = 7
+pub const RIP: u64 = 8
+pub const ISH: u64 = 9
+pub const I8: u64 = 10
+pub const I32: u64 = 11
+pub const IMR: u64 = 12
+pub const I64: u64 = 13
+pub const JCC: u64 = 14
+pub const JMP: u64 = 15
+pub const CALL: u64 = 16
+pub const MOV: u64 = 17
+pub const OP: u64 = 18
+pub const STREAMS: u64 = 19
+/// The fields' header: the code's two bounds, then each stream's length.
+pub const FIELDS_HEADER: u64 = 84
+
+/// Version 1's streams, in its order: it has no MOV.
+const VERSION_1: [u8; 18] = [0, 1, 2, 4, 3, 5, 6, 7, 8, 10, 9, 11, 12, 13, 14, 15, 16, 18]
+
+// What an opcode takes: a ModRM byte, plus one of the operands below it.
+pub const MODRM: u8 = 8
+pub const IMM8: u8 = 1
+/// 16 bits after an operand size prefix, otherwise 32.
+pub const IMM32: u8 = 2
+/// The same, or 64 bits after REX.W (MOV r, imm).
+pub const IMM64: u8 = 3
+pub const REL8: u8 = 4
+pub const REL32_CALL: u8 = 5
+pub const REL32_JUMP: u8 = 6
+/// TEST's immediate, when its ModRM says so (F6, F7).
+pub const IMM_TEST: u8 = 7
+
+fn one(op: u8) -> u8 {
+    match op {
+        0x62 | 0x63 | 0x84 | 0x85 | 0x86 | 0x87 | 0x88 | 0x89 | 0x8a | 0x8b | 0x8c | 0x8d | 0x8e | 0x8f
+        | 0xc4 | 0xc5 | 0xd0 | 0xd1 | 0xd2 | 0xd3 | 0xd8 | 0xd9 | 0xda | 0xdb | 0xdc | 0xdd | 0xde | 0xdf
+        | 0xfe | 0xff => MODRM,
+        0x6b | 0x80 | 0x83 | 0xc0 | 0xc1 | 0xc6 => MODRM | IMM8,
+        0x69 | 0x81 | 0xc7 => MODRM | IMM32,
+        0xf6 | 0xf7 => MODRM | IMM_TEST,
+        0x6a | 0xa8 | 0xcd => IMM8,
+        0x68 | 0xa9 => IMM32,
+        0xeb => REL8,
+        0xe8 => REL32_CALL,
+        0xe9 => REL32_JUMP,
+        _ => {
+            if op < 0x40 {
+                if op & 7 < 4 { MODRM } else if op & 7 == 4 { IMM8 } else if op & 7 == 5 { IMM32 } else { 0 }
+            } else if op & 0xf0 == 0x70 {
+                REL8
+            } else if op & 0xf8 == 0xb0 || op & 0xf8 == 0xe0 {
+                IMM8
+            } else if op & 0xf8 == 0xb8 {
+                IMM64
+            } else {
+                0
+            }
+        },
+    }
+}
+
+fn two(op: u8) -> u8 {
+    match op {
+        0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0b | 0x0e | 0x30 | 0x31 | 0x32 | 0x33 | 0x34 | 0x35 | 0x37
+        | 0x77 | 0xa0 | 0xa1 | 0xa2 | 0xa8 | 0xa9 | 0xaa => 0,
+        0x70 | 0x71 | 0x72 | 0x73 | 0xa4 | 0xac | 0xba | 0xc2 | 0xc4 | 0xc5 | 0xc6 => MODRM | IMM8,
+        _ => if op & 0xf8 == 0xc8 { 0 } else if op & 0xf0 == 0x80 { REL32_JUMP } else { MODRM },
+    }
+}
+
+/// Two opcodes to a byte, the even one in the low half. The second table follows the first.
+fn packed_tables() -> [u8; 256] {
+    let table: [u8; 256] = [0; 256]
+    for i in 0..128u64 {
+        let even = (i * 2).to_u8()
+        table[i] = one(even) | one(even + 1) << 4
+        table[128 + i] = two(even) | two(even + 1) << 4
+    }
+    table
+}
+
+const TABLES: [u8; 256] = packed_tables()
+
+/// What follows a one-byte opcode, or one after `0F` when `escaped`.
+@inline(always)
+pub fn operands(op: u8, escaped: bool) -> u8 {
+    let i = (op >> 1).to_u64() + (if escaped { 128 } else { 0 })
+    TABLES[i] >> ((op & 1) * 4) & 15
+}
+
+/// Whether `b` is a legacy prefix.
+@inline(always)
+pub fn is_prefix(b: u8) -> bool {
+    match b {
+        0x66 | 0x67 | 0xf2 | 0xf3 | 0xf0 | 0x2e | 0x3e | 0x26 | 0x64 | 0x65 | 0x36 => true,
+        _ => false,
+    }
+}

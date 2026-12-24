@@ -1,0 +1,6 @@
+/// The checked reader of Heddle members (FORMAT.md): no allocation, no capabilities, no C.
+Package {
+    name: "heddle.reader"
+    src: "."
+    caps: []
+}

@@ -1,0 +1,60 @@
+/// `heddle compare`: the member's size beside the usual filters'.
+namespace heddle
+
+/// `input` as one plain LZMA stream, lc/lp/pb 3/0/2: its size.
+fn lzma_size(input: [u8], setting: Setting) -> u64 needs { Sdk } fails { Error } {
+    compress(input, heddle.reader.SOLID, setting)?.len()
+}
+
+/// Runs a shell command, and gives its output if it succeeds.
+fn shell(command: str) -> Option<str> needs { std.sys.Process } {
+    let child = std.sys.command("sh")
+    child.args = ["-c", command.clone()]
+    let result = try { std.sys.Process.run_status(child)? } catch { std.sys.IoError { .. } => return Option.None }
+    if result.status is .Code { code: 0 } { .Some(result.stdout.clone()) } else { .None }
+}
+
+/// The packed size 7-Zip lists for `archive`.
+fn listed_size(program: str, archive: str) -> Option<u64> needs { std.sys.Process } {
+    let .Some(listing) = shell("LC_ALL=C ${program} l -slt \"${archive}\" 2>/dev/null") else { return Option.None }
+    for line in listing.lines() {
+        if line.starts_with("Packed Size = ") {
+            return try { Option.Some(std.num.parse_u64(line["Packed Size = ".len()..])?) } catch {
+                std.Malformed { .. } | std.Overflow { .. } => Option.None,
+            }
+        }
+    }
+    .None
+}
+
+/// BCJ2 with three LZMA streams, as 7-Zip packs it, if 7z or 7zz runs.
+fn bcj2_size(input: [u8]) -> Option<u64> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let base = std.sys.Env.var("TMPDIR") ?? ""
+    if base.is_empty() { base = "/tmp" }
+    let dir = "${base}/heddle-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+    let file = "${dir}/bin"
+    let archive = "${dir}/a.7z"
+    try {
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        std.sys.Fs.write(file, input.to_vec())?
+    } catch { std.sys.IoError { .. } => return Option.None }
+    let size: Option<u64> = .None
+    for program in ["7z", "7zz"] {
+        let options = "-m0=BCJ2 -m1=LZMA:d=8m:fb=96 -m2=LZMA:d=8m:fb=96 -m3=LZMA:d=8m:fb=96 -mb0:1 -mb0s1:2 -mb0s2:3"
+        if shell("${program} a ${options} -sibin \"${archive}\" <\"${file}\" >/dev/null 2>&1").is_some() {
+            size = listed_size(program, archive)
+            if size.is_some() { break }
+        }
+    }
+    let _ = try std.sys.Fs.remove_tree(dir)
+    size
+}
+
+/// The table `compare` prints: two lines, tab separated.
+fn comparison(input: [u8], member: u64, setting: Setting) -> str
+    needs { Sdk, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let seven = match bcj2_size(input) { .Some(n) => "$n", .None => "n/a" }
+    let plain = lzma_size(input, setting)?
+    let bcj = lzma_size(bcj_x86(input).view_of(), setting)?
+    "input\tLZMA\tx86 BCJ\tBCJ2\theddle\n${input.len}\t${plain}\t${bcj}\t${seven}\t${member - heddle.reader.HEADER_BYTES}\n"
+}

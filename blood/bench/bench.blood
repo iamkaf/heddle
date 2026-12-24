@@ -1,0 +1,72 @@
+/// The Blood side of the in-process benchmark: `bench IMAGE LO HI STREAM MEMBER N`, as bench.c.
+namespace heddle.bench
+
+fn row(name: str, made: [u8], ns: Vec<u64>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(name)
+    out.push_byte(' ')
+    out.push_hex(std.hash.crc32(made).to_u64(), 8, .Lower)
+    for t in ns {
+        out.push_byte(' ')
+        out.push_u64(t)
+    }
+    out.push_byte('\n')
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+pub fn main() needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.Overflow, heddle.Error, heddle.reader.Refused } {
+    let args = std.os.args()
+    let image = std.sys.Fs.read(args[0])?
+    let code = heddle.Range { lo: std.num.parse_u64(args[1])?, hi: std.num.parse_u64(args[2])? }
+    let stream = std.sys.Fs.read(args[3])?
+    let member = std.sys.Fs.read(args[4])?
+    let runs = std.num.parse_u64(args[5])?
+
+    let ns: Vec<u64> = []
+    let fields = heddle.split(image, code)?
+    for _ in 0..runs {
+        let t = std.perf.now_ns()
+        let made = heddle.split(image, code)?
+        ns.push(std.perf.now_ns() - t)
+        fields = move made
+    }
+    row("split", fields.bytes.view_of(), ns)?
+
+    ns.clear()
+    let dictionary = std.bytes.Bytes.new()
+    for _ in 0..runs {
+        let t = std.perf.now_ns()
+        let made = heddle.encode_dictionary(fields.ops(), fields.tokens)
+        ns.push(std.perf.now_ns() - t)
+        dictionary = move made
+    }
+    row("dictionary", dictionary.view_of(), ns)?
+
+    ns.clear()
+    let size = fields.bytes.len()
+    let restored = std.bytes.Bytes.zeroed(image.len())
+    let scratch = std.bytes.Bytes.zeroed(size)
+    for _ in 0..runs {
+        scratch.copy_from_slice(0, fields.bytes.view_of(), 0, size)
+        let t = std.perf.now_ns()
+        heddle.reader.unsplit(mut restored.slice_mut(0, image.len()), mut scratch.slice_mut(0, size), .Solid)?
+        ns.push(std.perf.now_ns() - t)
+    }
+    row("unsplit", restored.view_of(), ns)?
+
+    ns.clear()
+    for _ in 0..runs {
+        let t = std.perf.now_ns()
+        heddle.reader.unpack(stream, mut scratch.slice_mut(0, size))?
+        ns.push(std.perf.now_ns() - t)
+    }
+    row("lzma", scratch.view_of(), ns)?
+
+    ns.clear()
+    for _ in 0..runs {
+        let t = std.perf.now_ns()
+        heddle.reader.decode(member, mut restored.slice_mut(0, image.len()), mut scratch.slice_mut(0, size))?
+        ns.push(std.perf.now_ns() - t)
+    }
+    row("reader", restored.view_of(), ns)?
+}

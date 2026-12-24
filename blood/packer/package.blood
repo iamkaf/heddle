@@ -1,0 +1,16 @@
+/// The packer and its command: `heddle pack`, `unpack`, `fields` and `compare`, as `pack.c`
+/// has them. The LZMA encoder and 7-Zip's x86 converter stay in C (`../../lzma`), behind the
+/// same small shim the Rust packer uses.
+Package {
+    name: "heddle"
+    src: "."
+    entry: "heddle.main"
+    deps: [Dep { name: "heddle.reader" }]
+    ffi: Ffi {
+        symbols: ["heddle_lzma", "x86_Convert"]
+        common: Link {
+            c_sources: ["c/shim.c", "c/encoder.c", "c/finder.c", "c/bra86.c"]
+            c_flags: ["-O2", "-D_7ZIP_ST"]
+        }
+    }
+}

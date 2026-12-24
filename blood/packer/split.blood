@@ -1,0 +1,155 @@
+/// The field split (FORMAT.md, "Fields").
+namespace heddle
+
+/// An image's fields, and where each instruction's bytes start in the OP stream, with that
+/// stream's end last.
+pub struct Fields {
+    pub bytes: std.bytes.Bytes,
+    pub tokens: Vec<u32>,
+    /// Where each stream starts in `bytes`, then where the data starts.
+    pub starts: [u64; 20],
+}
+
+/// The OP stream.
+pub fn Fields.ops(f: Fields) -> [u8] {
+    f.bytes.view_range(f.starts[heddle.reader.OP], f.starts[heddle.reader.OP + 1])
+}
+
+/// The walker's place in the code, which reads as zeros past its end, and the streams so far.
+struct Splitter { pos: u64, hi: u64, streams: Vec<std.bytes.Bytes> }
+
+/// Moves the next byte to `stream`, and gives it.
+@inline(always)
+fn Splitter.byte(mut s: Splitter, image: [u8], stream: u64) -> u8 {
+    let b: u8 = if s.pos < s.hi { image[s.pos] } else { 0 }
+    s.pos += 1
+    s.streams[stream].push_byte(b)
+    b
+}
+
+/// Moves the next `n` bytes to `stream`.
+fn Splitter.part(mut s: Splitter, image: [u8], stream: u64, n: u64) {
+    if n == 4 && s.pos + 4 <= s.hi {
+        s.streams[stream].push_u32_le(std.bytes.load_u32_le(image, s.pos))
+        s.pos += 4
+        return
+    }
+    for _ in 0..n { let _ = s.byte(image, stream) }
+}
+
+/// Walks one instruction. Gives the stream of its call, conditional jump or RIP-relative field,
+/// whose four bytes are then that stream's last.
+fn Splitter.walk(mut s: Splitter, image: [u8]) -> Option<u64> {
+    let relative: Option<u64> = .None
+    let narrow = false
+    let op = s.byte(image, heddle.reader.OP)
+    while heddle.reader.is_prefix(op) {
+        narrow = narrow || op == 0x66
+        op = s.byte(image, heddle.reader.OP)
+    }
+    let wide = false
+    if op & 0xf0 == 0x40 {              // REX
+        wide = op & 8 != 0
+        op = s.byte(image, heddle.reader.OP)
+    }
+    let escaped = op == 0x0f
+    if escaped { op = s.byte(image, heddle.reader.OP) }
+    let kind: u8 = 0
+    if escaped && (op == 0x38 || op == 0x3a) {
+        kind = if op == 0x3a { heddle.reader.MODRM | heddle.reader.IMM8 } else { heddle.reader.MODRM }
+        let _ = s.byte(image, heddle.reader.OP)
+    } else {
+        kind = heddle.reader.operands(op, escaped)
+    }
+    let modrm: u8 = 0
+    if kind & heddle.reader.MODRM != 0 {
+        modrm = s.byte(image, heddle.reader.OP)
+        let mode = modrm >> 6
+        if mode != 3 {
+            let stack = false
+            if modrm & 7 == 4 {
+                let base = s.byte(image, heddle.reader.SIB) & 7
+                stack = base == 4
+                if base == 5 && mode == 0 { s.part(image, heddle.reader.D32, 4) }
+            } else if modrm & 0xc7 == 5 {
+                relative = .Some(heddle.reader.RIP)
+                s.part(image, heddle.reader.RIP, 4)
+            }
+            // LEA's displacements apart, and those off the stack pointer.
+            let lea = op == 0x8d
+            if mode == 1 {
+                let _ = s.byte(image,
+                    if lea { heddle.reader.D8L } else if stack { heddle.reader.D8S } else { heddle.reader.D8 })
+            } else if mode == 2 {
+                s.part(image,
+                    if lea { heddle.reader.D32L } else if stack { heddle.reader.D32S } else { heddle.reader.D32 }, 4)
+            }
+        }
+    }
+    kind = kind & 7
+    if kind == heddle.reader.IMM_TEST {
+        kind = if modrm >> 3 & 6 != 0 { 0 } else if op == 0xf6 { heddle.reader.IMM8 } else { heddle.reader.IMM32 }
+    }
+    if kind == 0 { return relative }
+
+    // The immediate or distance.
+    let size: u64 = if narrow { 2 } else { 4 }
+    let stream = heddle.reader.I32
+    if kind == heddle.reader.IMM8 || kind == heddle.reader.REL8 {
+        size = 1
+        stream = if kind == heddle.reader.REL8 { heddle.reader.J8 }
+            else if op & 0xfe == 0xc0 { heddle.reader.ISH }
+            else { heddle.reader.I8 }
+    } else if kind == heddle.reader.IMM32 {
+        if op == 0xc7 { stream = heddle.reader.MOV }
+    } else if kind == heddle.reader.IMM64 {
+        stream = if wide { heddle.reader.I64 } else { heddle.reader.IMR }
+        if wide { size = 8 }
+    } else {
+        size = 4
+        stream = if kind == heddle.reader.REL32_CALL { heddle.reader.CALL }
+            else if escaped { heddle.reader.JCC }
+            else { heddle.reader.JMP }
+        if stream != heddle.reader.JMP { relative = .Some(stream) }
+    }
+    s.part(image, stream, size)
+    relative
+}
+
+/// Splits the code at `code`.
+pub fn split(image: [u8], code: Range) -> Fields fails { Error } {
+    if code.lo > code.hi || code.hi > image.len || image.len > heddle.reader.MAX_IMAGE { fail Error.Bounds }
+    let s = Splitter { pos: code.lo, hi: code.hi, streams: [] }
+    for _ in 0..heddle.reader.STREAMS { s.streams.push(std.bytes.Bytes.new()) }
+    let tokens: Vec<u32> = []
+    while s.pos < code.hi {
+        tokens.push(s.streams[heddle.reader.OP].len().to_u32())
+        let relative = s.walk(image)
+        // A complete instruction's target is stored as a file offset.
+        if relative is .Some(stream) && s.pos <= code.hi {
+            let at = s.streams[stream].len() - 4
+            let distance = std.bytes.load_u32_le(s.streams[stream].view_of(), at)
+            s.streams[stream].put_u32_le(at, wrapping_add(distance, s.pos.to_u32()))
+        }
+    }
+    let Splitter { pos, streams, .. } = move s
+    tokens.push(streams[heddle.reader.OP].len().to_u32())
+
+    let bytes = std.bytes.Bytes.with_capacity(heddle.reader.FIELDS_HEADER + image.len + pos - code.hi)
+    bytes.push_u32_le(code.lo.to_u32())
+    bytes.push_u32_le(code.hi.to_u32())
+    for stream in streams { bytes.push_u32_le(stream.len().to_u32()) }
+    let starts: [u64; 20] = [0; 20]
+    for i in 0..streams.len() {
+        starts[i] = bytes.len()
+        bytes.push_bytes(streams[i].view_of())
+    }
+    starts[heddle.reader.STREAMS] = bytes.len()
+    bytes.push_bytes(image[0..code.lo])
+    bytes.push_bytes(image[code.hi..])
+    Fields { bytes, tokens, starts }
+}
+
+@inline
+@overflow(wrap)
+fn wrapping_add(a: u32, b: u32) -> u32 { a + b }

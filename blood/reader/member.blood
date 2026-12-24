@@ -1,0 +1,117 @@
+/// Heddle's checked reader: `unpack.c` and `unsplit.c` built with `HEDDLE_CHECKED`, in Blood.
+/// It takes the caller's three buffers and allocates nothing; the 16 KB of LZMA probabilities
+/// are on the stack. It accepts and refuses exactly the members the C and Python readers do.
+namespace heddle.reader
+
+/// The reader's window: every match distance is below `1 << WINDOW_BITS` (heddle.h).
+pub const WINDOW_BITS: u32 = 23
+/// The largest image a member can hold.
+pub const MAX_IMAGE: u64 = 0xffff_ff00
+pub const HEADER_BYTES: u64 = 16
+
+/// The member is damaged, or a buffer is too small for it.
+@derive(Copy)
+pub struct Refused {}
+
+/// How the fields after the header are laid out, from the member's four-byte tag.
+@derive(Copy, Eq)
+pub enum Layout {
+    /// `HDL1`, version 1: one stream, and no MOV stream among the fields.
+    Version1,
+    /// `HDS2`: one LZMA stream.
+    Solid,
+    /// `HDB2`: blocks, each with its own LZMA properties.
+    Blocks,
+    /// `HDX2`: blocks, with each JCC target XORed with the one before it.
+    XorBlocks,
+}
+
+/// The sizes and layout a member's header states.
+@derive(Copy)
+pub struct Header {
+    pub layout: Layout,
+    pub image: u64,
+    /// The fields' size, which is the scratch the reader needs.
+    pub fields: u64,
+    pub crc: u32,
+}
+
+/// The header of `member`, or `.None` if the tag is not one this reader knows.
+pub fn Header.parse(member: [u8]) -> Option<Header> {
+    if member.len < HEADER_BYTES { return .None }
+    let layout = match std.bytes.load_u32_le(member, 0) {
+        0x314c_4448 => Layout.Version1,
+        0x3253_4448 => Layout.Solid,
+        0x3242_4448 => Layout.Blocks,
+        0x3258_4448 => Layout.XorBlocks,
+        _ => return .None,
+    }
+    .Some(Header {
+        layout,
+        image: std.bytes.load_u32_le(member, 4).to_u64(),
+        fields: std.bytes.load_u32_le(member, 8).to_u64(),
+        crc: std.bytes.load_u32_le(member, 12),
+    })
+}
+
+/// CRC-32 a bit at a time, as `unpack.c` does it: a table would outweigh the rest of the reader.
+fn crc32_from(start: u32, bytes: [u8]) -> u32 {
+    let crc = start
+    for b in bytes {
+        crc = crc ^ b.to_u32()
+        for _ in 0..8u32 {
+            crc = (crc >> 1) ^ (if crc & 1 == 1 { 0xedb8_8320 } else { 0 })
+        }
+    }
+    crc
+}
+
+/// Restores `member` to the start of `image`, using the start of `scratch` for its fields, and
+/// leaves the scratch it used zeroed. Both buffers may be larger than the header asks. What
+/// they hold after a refusal is unspecified.
+pub fn decode(member: [u8], mut image: [u8], mut scratch: [u8]) fails { Refused } {
+    let .Some(header) = Header.parse(member) else { fail Refused {} }
+    if member.len < 21 || header.image > image.len || header.image > MAX_IMAGE
+        || header.fields > scratch.len || header.fields < 80 {
+        fail Refused {}
+    }
+    let crc = crc32_from(crc32_from(0xffff_ffff, member[0..12]), member[HEADER_BYTES..])
+    if crc ^ 0xffff_ffff != header.crc { fail Refused {} }
+
+    let probs = Probs.new()
+    if header.layout is .Version1 | .Solid {
+        expand(member[HEADER_BYTES..], mut scratch[0..header.fields], SOLID, mut probs)?
+    } else {
+        expand_blocks(member, header, mut image, mut scratch, mut probs)?
+    }
+    unsplit(mut image[0..header.image], mut scratch[0..header.fields], header.layout)?
+}
+
+/// Every block of a grouped member in turn, which together make exactly the fields. A dictionary
+/// block's intermediate bytes go through the image, which nothing else needs until `unsplit`.
+fn expand_blocks(member: [u8], header: Header, mut image: [u8], mut scratch: [u8], mut probs: Probs) fails { Refused } {
+    let pos = HEADER_BYTES
+    let out: u64 = 0
+    while pos < member.len {
+        if member.len - pos < 9 { fail Refused {} }
+        let props = member[pos]
+        let packed = std.bytes.load_u32_le(member, pos + 1).to_u64()
+        let raw = std.bytes.load_u32_le(member, pos + 5).to_u64()
+        pos += 9
+        if packed > member.len - pos || raw > header.fields - out { fail Refused {} }
+        let stream = member[pos..pos + packed]
+        if props == DICTIONARY_BLOCK {
+            if packed < 4 { fail Refused {} }
+            let tokens = std.bytes.load_u32_le(stream, 0).to_u64()
+            if tokens > header.image { fail Refused {} }
+            expand(stream[4..], mut image[0..tokens], DICTIONARY, mut probs)?
+            expand_dictionary(mut image[0..tokens], mut scratch[out..out + raw])?
+        } else {
+            let .Some(p) = Props.from_byte(props) else { fail Refused {} }
+            expand(stream, mut scratch[out..out + raw], p, mut probs)?
+        }
+        pos += packed
+        out += raw
+    }
+    if out != header.fields { fail Refused {} }
+}

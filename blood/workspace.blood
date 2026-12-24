@@ -1,0 +1,5 @@
+/// Heddle in Blood: the checked reader, the packer with its command, a C interface to the
+/// reader for the repository's own tests, and the benchmarks. README.md says how to build each.
+Workspace {
+    members: ["reader", "packer", "cabi", "bench"]
+}
