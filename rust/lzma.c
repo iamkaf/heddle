@@ -1,6 +1,7 @@
 /* Keep the two native LZMA option structures on the C side of the ABI. */
 #include <stdint.h>
 #include <stdlib.h>
+#include "../heddle.h"
 #ifdef HEDDLE_LIBLZMA
 #include <lzma.h>
 #else
@@ -9,6 +10,14 @@
 static void *allocate(void *p, size_t n) { (void)p; return malloc(n); }
 static void release(void *p, void *q) { (void)p; free(q); }
 #endif
+
+/* heddle_decode with its state on this call's stack, so threads need no lock. */
+int heddle_read(const uint8_t *src, uint32_t bytes, uint8_t *dst, uint32_t capacity,
+                uint8_t *scratch, uint32_t available)
+{
+    heddle_state state;
+    return heddle_decode_with(&state, src, bytes, dst, capacity, scratch, available);
+}
 
 /* Return 0 on success, 1 for a short output buffer and -1 on error. */
 int heddle_lzma(const uint8_t *src, size_t n, uint8_t *dst, size_t *size,

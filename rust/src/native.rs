@@ -1,5 +1,3 @@
-use std::sync::Mutex;
-
 use crate::Settings;
 
 extern "C" {
@@ -15,7 +13,7 @@ extern "C" {
         mode: u32,
         props: u32,
     ) -> i32;
-    fn heddle_decode(
+    fn heddle_read(
         src: *const u8,
         bytes: u32,
         dst: *mut u8,
@@ -59,14 +57,12 @@ pub fn compress(input: &[u8], props: u8, s: &Settings) -> Result<Vec<u8>, &'stat
 }
 
 pub fn verify(member: &[u8], image: &[u8], need: u32) -> Result<(), &'static str> {
-    static DECODER: Mutex<()> = Mutex::new(());
     let mut decoded = vec![0; image.len().max(1)];
     let mut scratch = vec![0; need as usize];
     // SAFETY: pack checks the u32 lengths. The buffers are disjoint and
-    // the mutex serializes all access to the reader's static workspace.
-    let _guard = DECODER.lock().unwrap();
+    // each call owns the reader's state.
     let result = unsafe {
-        heddle_decode(
+        heddle_read(
             member.as_ptr(),
             member.len() as u32,
             decoded.as_mut_ptr(),

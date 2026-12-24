@@ -35,6 +35,7 @@ fn main() {
             "/std:c11",
             "/c",
             "/DHEDDLE_CHECKED",
+            "/DHEDDLE_STATE",
             "/D_7ZIP_ST",
         ]);
         ar.args(["/nologo", "/OUT:heddle_native.lib"]);
@@ -45,6 +46,7 @@ fn main() {
             "-fPIC",
             "-c",
             "-DHEDDLE_CHECKED",
+            "-DHEDDLE_STATE",
             "-D_7ZIP_ST",
         ]);
         ar.args(["crs", "libheddle_native.a"]);
