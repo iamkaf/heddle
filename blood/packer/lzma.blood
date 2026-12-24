@@ -1,0 +1,60 @@
+/// The LZMA SDK's encoder, through the Rust packer's shim, and 7-Zip's x86 converter.
+namespace heddle
+
+shareable extern service Sdk {
+    /// 0 for success, 1 for a short output buffer and -1 for an error.
+    fn encode(input: [u8], @ptr mut out: [u8], mut size: std.ffi.CSize, dict: u32, nice: u32, depth: u32,
+        mf: u32, mode: u32, props: u32) -> i32 = "heddle_lzma"
+    fn convert_x86(mut data: [u8], ip: u32, mut state: u32, encoding: i32) -> std.ffi.CSize = "x86_Convert"
+}
+
+/// The match finders, as liblzma numbers them.
+@derive(Copy, Eq)
+pub enum MatchFinder { Hc3, Hc4, Bt2, Bt3, Bt4 }
+
+fn MatchFinder.number(m: MatchFinder) -> u32 {
+    match m { .Hc3 => 0x03, .Hc4 => 0x04, .Bt2 => 0x12, .Bt3 => 0x13, .Bt4 => 0x14 }
+}
+
+@derive(Copy, Eq)
+pub enum Mode { Fast, Normal }
+
+/// How the encoder looks for matches. The packer chooses each stream's lc, lp and pb. The
+/// defaults packed the README's game core smallest with this encoder.
+@derive(Copy)
+pub struct Setting {
+    /// The window, never past the readers'.
+    pub dict_size: u32 = 0x80_0000
+    pub nice_len: u32 = 64
+    /// 0 for the match finder's default.
+    pub depth: u32 = 256
+    pub mf: MatchFinder = MatchFinder.Bt3
+    pub mode: Mode = Mode.Normal
+}
+
+/// `input` as raw LZMA1 with an end marker.
+pub fn compress(input: [u8], props: heddle.reader.Props, s: Setting) -> std.bytes.Bytes needs { Sdk } fails { Error } {
+    // Raw LZMA1 can expand incompressible data: retry on a short buffer.
+    let room = input.len + input.len / 16 + 64
+    loop {
+        let out = std.bytes.Bytes.zeroed(room)
+        let size = std.ffi.CSize.from_u64(room)
+        let result = Sdk.encode(input, mut out.slice_mut(0, room), mut size, s.dict_size, s.nice_len, s.depth,
+            s.mf.number(), if s.mode is .Normal { 2 } else { 1 }, props.to_byte().to_u32())
+        if result == 0 {
+            out.truncate(size.to_u64())
+            return out
+        }
+        if result != 1 { fail Error.Encoder }
+        room *= 2
+    }
+}
+
+/// `input` with its x86 branch targets made absolute, as XZ's x86 BCJ filter does.
+fn bcj_x86(input: [u8]) -> std.bytes.Bytes needs { Sdk } {
+    let out = std.bytes.Bytes.with_capacity(input.len)
+    out.push_bytes(input)
+    let state: u32 = 0
+    let _ = Sdk.convert_x86(mut out.slice_mut(0, input.len), 0, mut state, 1)
+    out
+}

@@ -1,0 +1,255 @@
+/// Raw LZMA1 with an end marker, accepted only when it is whole (FORMAT.md, "A whole LZMA
+/// stream"). The output is the dictionary, so there is no window to allocate.
+namespace heddle.reader
+
+/// A stream's literal context bits, literal position bits and position bits.
+@derive(Copy, Eq)
+pub struct Props { pub lc: u32, pub lp: u32, pub pb: u32 }
+
+/// The properties of a member's one stream.
+pub const SOLID: Props = Props { lc: 3, lp: 0, pb: 2 }
+/// The properties of a dictionary block's intermediate bytes.
+pub const DICTIONARY: Props = Props { lc: 3, lp: 0, pb: 0 }
+
+/// The properties a block's byte names, or `.None` for those a reader refuses.
+pub fn Props.from_byte(b: u8) -> Option<Props> {
+    let v = b.to_u32()
+    let p = Props { lc: v % 9, lp: v / 9 % 5, pb: v / 45 }
+    if p.pb > 4 || p.lc + p.lp > 3 { .None } else { .Some(p) }
+}
+
+pub fn Props.to_byte(p: Props) -> u8 {
+    ((p.pb * 5 + p.lp) * 9 + p.lc).to_u8()
+}
+
+// Where each of LZMA's probability tables starts.
+priv const IS_MATCH: u64 = 0        // [state][position]
+priv const IS_REP: u64 = 192        // [state], and the three below
+priv const IS_REP_G0: u64 = 204
+priv const IS_REP_G1: u64 = 216
+priv const IS_REP_G2: u64 = 228
+priv const IS_REP0_LONG: u64 = 240  // [state][position]
+priv const POS_SLOT: u64 = 432      // [length state][64]
+priv const POS_SPEC: u64 = 688      // the 115 for slots 4 to 13
+priv const ALIGN: u64 = 803         // 16
+priv const LEN: u64 = 819           // 514 per length coder
+priv const REP_LEN: u64 = 1333
+priv const LITERAL: u64 = 1847      // [context][0x300], at most eight contexts
+
+/// The probabilities, 11-bit, of every table.
+struct Probs { p: [u16; 7991] }
+
+fn Probs.new() -> Probs { Probs { p: [1024u16; 7991] } }
+
+fn Probs.reset(mut probs: Probs) {
+    for i in 0..7991u64 { probs.p[i] = 1024 }
+}
+
+/// The range decoder. Past the end its input reads as zeros, and `at` stops one past it.
+@derive(Copy)
+priv struct Coder { range: u32, code: u32, at: u64 }
+
+@inline(always)
+@overflow(wrap)
+priv fn Coder.shift(mut c: Coder, src: [u8]) {
+    let b: u32 = 0
+    if c.at < src.len { b = src[c.at].to_u32() }
+    if c.at <= src.len { c.at += 1 }
+    c.code = c.code << 8 | b
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Coder.normalize(mut c: Coder, src: [u8]) {
+    if c.range < 0x100_0000 {
+        c.range = c.range << 8
+        c.shift(src)
+    }
+}
+
+/// One bit, coded with the probability at `i`.
+@inline
+@overflow(wrap)
+priv fn Coder.bit(mut c: Coder, src: [u8], mut probs: Probs, i: u64) -> u64 {
+    let p = probs.p[i].to_u32()
+    let bound = (c.range >> 11) * p
+    let bit: u64 = 0
+    if c.code >= bound {
+        c.range = c.range - bound
+        c.code = c.code - bound
+        probs.p[i] = (p - (p >> 5)).to_u16()
+        bit = 1
+    } else {
+        c.range = bound
+        probs.p[i] = (p + ((2048 - p) >> 5)).to_u16()
+    }
+    c.normalize(src)
+    bit
+}
+
+/// `n` bits, high first, through a tree of probabilities from `base + 1`.
+@overflow(wrap)
+priv fn Coder.tree(mut c: Coder, src: [u8], mut probs: Probs, base: u64, n: u64) -> u64 {
+    let m: u64 = 1
+    for _ in 0..n { m = m << 1 | c.bit(src, mut probs, base + m) }
+    m - (1u64 << n)
+}
+
+/// The same, low bit first.
+@overflow(wrap)
+priv fn Coder.reverse_tree(mut c: Coder, src: [u8], mut probs: Probs, base: u64, n: u64) -> u64 {
+    let m: u64 = 1
+    let value: u64 = 0
+    for i in 0..n {
+        let b = c.bit(src, mut probs, base + m)
+        m = m << 1 | b
+        value = value | b << i
+    }
+    value
+}
+
+/// A match length less 2: 0 to 271.
+@overflow(wrap)
+priv fn Coder.length(mut c: Coder, src: [u8], mut probs: Probs, base: u64, position: u64) -> u64 {
+    if c.bit(src, mut probs, base) == 0 { return c.tree(src, mut probs, base + 2 + position * 8, 3) }
+    if c.bit(src, mut probs, base + 1) == 0 { return 8 + c.tree(src, mut probs, base + 130 + position * 8, 3) }
+    16 + c.tree(src, mut probs, base + 258, 8)
+}
+
+/// `n` bits at even odds. The sign of `code - range` decides each, as in unpack.c, so a stream
+/// whose code has left its range goes wrong in the same way there and here.
+@overflow(wrap)
+priv fn Coder.direct(mut c: Coder, src: [u8], n: u64) -> u64 {
+    let value: u64 = 0
+    for _ in 0..n {
+        c.range = c.range >> 1
+        c.code = c.code - c.range
+        let low = 0u32 - (c.code >> 31)
+        c.code = c.code + (c.range & low)
+        value = value << 1 | (low + 1).to_u64()
+        c.normalize(src)
+    }
+    value
+}
+
+/// A new distance, after a match of `length` (less 2): a 6-bit slot, then its low bits.
+@overflow(wrap)
+priv fn Coder.distance(mut c: Coder, src: [u8], mut probs: Probs, length: u64) -> u64 {
+    let slot = c.tree(src, mut probs, POS_SLOT + (if length < 3 { length } else { 3 }) * 64, 6)
+    if slot < 4 { return slot }
+    let low = (slot >> 1) - 1
+    let base = (2 | (slot & 1)) << low
+    if slot < 14 { return base + c.reverse_tree(src, mut probs, POS_SPEC + base - slot, low) }
+    base + (c.direct(src, low - 4) << 4) + c.reverse_tree(src, mut probs, ALIGN, 4)
+}
+
+/// A literal. After a match it is coded against `against`, the byte at the last distance,
+/// until the first bit that differs: `offset` is 0x100 while they agree and 0 after.
+@overflow(wrap)
+priv fn Coder.literal(mut c: Coder, src: [u8], mut probs: Probs, base: u64, against: Option<u8>) -> u8 {
+    let sym: u64 = 1
+    if against is .Some(byte) {
+        let match_bits = byte.to_u64()
+        let offset: u64 = 0x100
+        while sym < 0x100 {
+            match_bits = match_bits << 1
+            let was = offset
+            offset = offset & match_bits
+            let b = c.bit(src, mut probs, base + offset + was + sym)
+            sym = sym << 1 | b
+            if b == 0 { offset = offset ^ was }
+        }
+    } else {
+        while sym < 0x100 { sym = sym << 1 | c.bit(src, mut probs, base + sym) }
+    }
+    (sym & 0xff).to_u8()
+}
+
+/// Decodes `src` to exactly `dst`, or refuses it. Resets `probs` first.
+@overflow(wrap)
+fn expand(src: [u8], mut dst: [u8], props: Props, mut probs: Probs) fails { Refused } {
+    probs.reset()
+    if src.len != 0 && src[0] != 0 { fail Refused {} }
+    let c = Coder { range: 0xffff_ffff, code: 0, at: 0 }
+    for _ in 0..5u32 { c.shift(src) }
+
+    let size = dst.len
+    let lc = props.lc.to_u64()
+    let lp_mask = (1u64 << props.lp.to_u64()) - 1
+    let pb_mask = (1u64 << props.pb.to_u64()) - 1
+    let out: u64 = 0
+    let state: u64 = 0
+    let rep: [u64; 4] = [0; 4]
+    loop {                              // to the end marker
+        let position = out & pb_mask
+        if c.bit(src, mut probs, IS_MATCH + state * 16 + position) == 0 {
+            if out == size { fail Refused {} }
+            let before: u64 = if out == 0 { 0 } else { dst[out - 1].to_u64() }
+            let context = (out & lp_mask) << lc | before >> (8 - lc)
+            let against: Option<u8> = if state >= 7 { .Some(dst[out - rep[0] - 1]) } else { .None }
+            dst[out] = c.literal(src, mut probs, LITERAL + 0x300 * context, against)
+            out += 1
+            state = if state < 4 { 0 } else if state < 10 { state - 3 } else { state - 6 }
+            continue
+        }
+        let length: u64 = 0
+        let distance: u64 = 0
+        if c.bit(src, mut probs, IS_REP + state) == 1 {
+            // A repeated distance. None at the start, or after the last byte.
+            if out == 0 || out >= size { fail Refused {} }
+            if c.bit(src, mut probs, IS_REP_G0 + state) == 0 {
+                distance = rep[0]
+                if c.bit(src, mut probs, IS_REP0_LONG + state * 16 + position) == 0 {
+                    dst[out] = dst[out - distance - 1]
+                    out += 1
+                    state = if state < 7 { 9 } else { 11 }
+                    continue
+                }
+            } else {
+                if c.bit(src, mut probs, IS_REP_G1 + state) == 0 {
+                    distance = rep[1]
+                } else {
+                    if c.bit(src, mut probs, IS_REP_G2 + state) == 0 {
+                        distance = rep[2]
+                    } else {
+                        distance = rep[3]
+                        rep[3] = rep[2]
+                    }
+                    rep[2] = rep[1]
+                }
+                rep[1] = rep[0]
+            }
+            length = c.length(src, mut probs, REP_LEN, position)
+            state = if state < 7 { 8 } else { 11 }
+        } else {
+            length = c.length(src, mut probs, LEN, position)
+            state = if state < 7 { 7 } else { 10 }
+            distance = c.distance(src, mut probs, length)
+            if distance >= out || distance >> WINDOW_BITS.to_u64() != 0 {
+                if distance == 0xffff_ffff && out == size { break }
+                fail Refused {}         // before the start or the window
+            }
+            rep[3] = rep[2]
+            rep[2] = rep[1]
+            rep[1] = rep[0]
+        }
+        rep[0] = distance
+        length += 2
+        if length > size - out { fail Refused {} }
+        copy_match(mut dst, out, distance + 1, length)
+        out += length
+    }
+    if c.code != 0 || c.at != src.len { fail Refused {} }
+}
+
+/// Copies `length` bytes to `at` from `distance` before it, repeating what it has just written.
+@overflow(wrap)
+priv fn copy_match(mut dst: [u8], at: u64, distance: u64, length: u64) {
+    for i in at..at + length { dst[i] = dst[i - distance] }
+}
+
+/// `heddle_unpack`: a whole stream, lc/lp/pb 3/0/2, that makes exactly `dst`.
+pub fn unpack(stream: [u8], mut dst: [u8]) fails { Refused } {
+    let probs = Probs.new()
+    expand(stream, mut dst, SOLID, mut probs)?
+}

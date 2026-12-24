@@ -1,0 +1,9 @@
+/// The reader for C callers, so that the repository's native tests can run on it: build with
+/// `--emit staticlib` or `--emit cdylib`. `heddle_h.c` gives it the names and types of heddle.h.
+Package {
+    name: "heddle.cabi"
+    src: "."
+    caps: []
+    deps: [Dep { name: "heddle.reader" }]
+    ffi: Ffi { symbols: ["heddle_blood_*"] }
+}

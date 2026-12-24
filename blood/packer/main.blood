@@ -1,0 +1,178 @@
+/// The `heddle` command, with the C packer's commands, options, messages and exit statuses.
+namespace heddle
+
+const USAGE: str = "usage: heddle pack INPUT OUTPUT [--code LO HI] [SETTING]
+       heddle unpack INPUT OUTPUT
+       heddle fields INPUT OUTPUT [--code LO HI]
+       heddle compare INPUT [--code LO HI] [SETTING]
+SETTING: --dict-size N (at most 8 MiB), --nice-len N, --depth N,
+         --mf hc3|hc4|bt2|bt3|bt4, --mode fast|normal
+"
+
+/// The largest image or fields `unpack` makes room for.
+const UNPACK_LIMIT: u64 = 256 << 20
+
+@derive(Copy, Eq)
+enum Verb { Pack, Unpack, Fields, Compare }
+
+struct Command {
+    verb: Verb,
+    input: std.path.OsPath,
+    /// Empty for `compare`.
+    output: std.path.OsPath,
+    code: Option<Range>,
+    setting: Setting,
+}
+
+/// The command line is not one the usage describes.
+@derive(Copy)
+struct Usage {}
+
+/// A number as Python's `int(s, 0)` reads it: decimal, 0x, 0o or 0b, with underscores between
+/// digits.
+fn parse_number(s: [u8]) -> u64 fails { Usage } {
+    let base: u64 = 10
+    let digits = s
+    if s.len > 1 && s[0] == '0' {
+        base = match s[1] { 'x' | 'X' => 16, 'o' | 'O' => 8, 'b' | 'B' => 2, _ => fail Usage {} }
+        digits = s[2..]
+    }
+    let value: Option<u64> = .None
+    for c in digits {
+        if c == '_' && value.is_some() { continue }
+        let digit = if c >= '0' && c <= '9' { c - '0' }
+            else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+            else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+            else { fail Usage {} }
+        let d = digit.to_u64()
+        let v = value ?? 0
+        if d >= base || v > (std.u64.MAX - d) / base { fail Usage {} }
+        value = .Some(v * base + d)
+    }
+    value ?? fail Usage {}
+}
+
+fn parse_within(s: [u8], lo: u64, hi: u64) -> u32 fails { Usage } {
+    let v = parse_number(s)?
+    if v < lo || v > hi { fail Usage {} }
+    v.to_u32()
+}
+
+/// Sets the option `name`, if it is one of a setting's.
+fn Setting.set(mut s: Setting, name: [u8], value: [u8]) -> bool fails { Usage } {
+    if std.bytes.eq(name, b"--mf") {
+        s.mf = if std.bytes.eq(value, b"hc3") { MatchFinder.Hc3 }
+            else if std.bytes.eq(value, b"hc4") { MatchFinder.Hc4 }
+            else if std.bytes.eq(value, b"bt2") { MatchFinder.Bt2 }
+            else if std.bytes.eq(value, b"bt3") { MatchFinder.Bt3 }
+            else if std.bytes.eq(value, b"bt4") { MatchFinder.Bt4 }
+            else { fail Usage {} }
+    } else if std.bytes.eq(name, b"--mode") {
+        s.mode = if std.bytes.eq(value, b"fast") { Mode.Fast }
+            else if std.bytes.eq(value, b"normal") { Mode.Normal }
+            else { fail Usage {} }
+    } else if std.bytes.eq(name, b"--dict-size") {
+        s.dict_size = parse_within(value, 4096, 1 << heddle.reader.WINDOW_BITS.to_u64())?
+    } else if std.bytes.eq(name, b"--nice-len") {
+        s.nice_len = parse_within(value, 2, 273)?
+    } else if std.bytes.eq(name, b"--depth") {
+        s.depth = parse_within(value, 0, 0xffff_ffff)?
+    } else {
+        return false
+    }
+    true
+}
+
+fn parse_command(args: Vec<std.bytes.Bytes>) -> Command fails { Usage } {
+    if args.is_empty() { fail Usage {} }
+    let word = args[0].view_of()
+    let verb = if std.bytes.eq(word, b"pack") { Verb.Pack }
+        else if std.bytes.eq(word, b"unpack") { Verb.Unpack }
+        else if std.bytes.eq(word, b"fields") { Verb.Fields }
+        else if std.bytes.eq(word, b"compare") { Verb.Compare }
+        else { fail Usage {} }
+    let paths: Vec<std.path.OsPath> = []
+    let code: Option<Range> = .None
+    let setting = Setting {}
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i].view_of()
+        if std.bytes.eq(arg, b"--code") && verb != .Unpack && i + 2 < args.len() && code.is_none() {
+            code = .Some(Range { lo: parse_number(args[i + 1].view_of())?, hi: parse_number(args[i + 2].view_of())? })
+            i += 3
+        } else if (verb is .Pack | .Compare) && i + 1 < args.len() && setting.set(arg, args[i + 1].view_of())? {
+            i += 2
+        } else if arg.len > 1 && arg[0] == '-' {
+            fail Usage {}
+        } else {
+            paths.push(std.path.OsPath.from_bytes(arg))
+            i += 1
+        }
+    }
+    if paths.len() != (if verb is .Compare { 1 } else { 2 }) { fail Usage {} }
+    let output = if verb is .Compare { std.path.OsPath.new() } else { paths[1].clone() }
+    Command { verb, input: paths[0].clone(), output, code, setting }
+}
+
+/// The image `member` holds.
+fn unpack(member: [u8]) -> std.bytes.Bytes fails { Error } {
+    let .Some(header) = heddle.reader.Header.parse(member) else { fail Error.MemberHeader }
+    if member.len > 0xffff_ffff || header.image > UNPACK_LIMIT || header.fields > UNPACK_LIMIT { fail Error.MemberHeader }
+    let image = std.bytes.Bytes.zeroed(header.image)
+    let scratch = std.bytes.Bytes.zeroed(header.fields)
+    try {
+        heddle.reader.decode(member, mut image.slice_mut(0, header.image), mut scratch.slice_mut(0, header.fields))?
+    } catch { heddle.reader.Refused {} => fail Error.Member }
+    image
+}
+
+fn Command.run(c: Command) -> std.bytes.Bytes
+    needs { Sdk, std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let input = std.sys.Fs.read_os(c.input)?
+    if c.verb is .Unpack { return unpack(input)? }
+    let code = match c.code {
+        .Some(range) => {
+            if range.lo > range.hi || range.hi > input.len() { fail Error.Bounds }
+            range
+        },
+        .None => code_bounds(input)?,
+    }
+    if c.verb is .Fields { return pack_fields(input, code)? }
+    let member = pack(input, code, c.setting)?
+    if c.verb is .Pack { return member }
+    let out = std.bytes.Bytes.new()
+    out.push_str(comparison(input, member.len(), c.setting)?)
+    out
+}
+
+fn say(message: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("heddle: ${message}") }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args_bytes()
+    let command = try { parse_command(args)? } catch {
+        Usage {} => {
+            let _ = try std.sys.Stdio.write_err_bytes(USAGE)
+            return 2
+        },
+    }
+    provide { Sdk, std.tasks.PoolTasks } {
+        try {
+            let output = command.run()?
+            if command.verb is .Compare {
+                std.sys.Stdio.write_out(output.view_of())?
+            } else {
+                std.sys.Fs.write_os(command.output, output.into_vec())?
+            }
+            0
+        } catch {
+            std.sys.IoError { kind, path } => {
+                say("${path}: ${kind.message()}")
+                1
+            },
+            e => {
+                say(e.message())
+                1
+            },
+        }
+    }
+}

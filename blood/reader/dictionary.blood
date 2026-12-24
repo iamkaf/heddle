@@ -1,0 +1,54 @@
+/// The opcode dictionary of a property-253 block (FORMAT.md, "Dictionary").
+namespace heddle.reader
+
+pub const DICTIONARY_BLOCK: u8 = 253
+/// The most rows a dictionary may have.
+pub const MAX_ROWS: u64 = 65025
+
+/// Turns a dictionary block's intermediate bytes, a row count, eight delta-coded columns and
+/// tags, into exactly `out`. The columns are summed in place. A row is checked only when a tag
+/// names it.
+fn expand_dictionary(mut src: [u8], mut out: [u8]) fails { Refused } {
+    if src.len < 2 { fail Refused {} }
+    let count = std.bytes.load_u16_le(src, 0).to_u64()
+    let pos = 2 + 8 * count
+    if count == 0 || count > MAX_ROWS || pos > src.len { fail Refused {} }
+    for lane in 0..8u64 {
+        sum_deltas(mut src[2 + lane * count..2 + (lane + 1) * count])
+    }
+    let short = 255 - (count - 1) / 255
+    let at: u64 = 0
+    while pos < src.len {
+        let tag = src[pos].to_u64()
+        pos += 1
+        let extra: u64 = 0
+        if tag == 0 || tag > short {
+            if pos == src.len { fail Refused {} }
+            extra = src[pos].to_u64()
+            pos += 1
+        }
+        if tag == 0 {
+            if extra == 0 || extra > src.len - pos || extra > out.len - at { fail Refused {} }
+            for j in 0..extra { out[at + j] = src[pos + j] }
+            pos += extra
+            at += extra
+        } else {
+            let row = if tag <= short { tag - 1 } else { short + extra * (255 - short) + (tag - 1 - short) }
+            if row >= count { fail Refused {} }
+            let length = src[2 + row].to_u64()
+            if length == 0 || length > 7 || length > out.len - at { fail Refused {} }
+            for j in 0..length { out[at + j] = src[2 + row + (j + 1) * count] }
+            at += length
+        }
+    }
+    if at != out.len { fail Refused {} }
+}
+
+@overflow(wrap)
+fn sum_deltas(mut column: [u8]) {
+    let before: u8 = 0
+    for b in mut column {
+        before = before + b
+        b = before
+    }
+}

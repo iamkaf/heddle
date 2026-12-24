@@ -1,0 +1,60 @@
+/// What the Rust packer's own tests check. tests/ holds the port to the C and Python packers.
+namespace heddle
+
+fn header() -> [u8; 84] { [0u8; 84] }
+
+test "complete targets are stored as file offsets and partial calls are not" {
+    let image: Vec<u8> = [9, 0xe8, 0xfa, 0xff, 0xff, 0xff, 0xe8, 1, 2, 9]
+    let f = split(image, Range { lo: 1, hi: 9 })?
+    assert std.bytes.eq(f.bytes.view_of()[header().len..], b"\0\0\0\0\x01\x02\0\0\xe8\xe8\x09\x09")
+    assert f.tokens.len() == 3
+}
+
+test "a RIP-relative target counts from the end of the immediate after it" {
+    let image: Vec<u8> = [0xc7, 0x05, 2, 0, 0, 0, 4, 3, 2, 1]
+    let whole = split(image, Range { lo: 0, hi: 10 })?
+    assert std.bytes.eq(whole.bytes.view_of()[84..], b"\x0c\0\0\0\x04\x03\x02\x01\xc7\x05")
+    let cut = split(image, Range { lo: 0, hi: 9 })?
+    assert std.bytes.eq(cut.bytes.view_of()[84..], b"\x02\0\0\0\x04\x03\x02\0\xc7\x05\x01")
+}
+
+test "bounds outside the image are refused" {
+    let image: Vec<u8> = [1, 2, 3]
+    for (lo, hi) in [(2u64, 1u64), (0, 4), (4, 4)] {
+        assert try { split(image, Range { lo, hi })?.tokens.is_empty() } catch { e => e == Error.Bounds }
+    }
+}
+
+test "the empty image's member" {
+    provide { Sdk, std.tasks.PoolTasks } {
+        let member = pack([], Range { lo: 0, hi: 0 }, Setting {})?
+        assert std.bytes.eq(member.view_of(), b"HDS2\0\0\0\0T\0\0\0\x6f\x5b\xe3\xbd\0\0\x6e\x81\x4d\xf3\xdf\xff\xff\x80\x02\0\0")
+        assert unpack(member.view_of())?.is_empty()
+    }
+}
+
+fn number_or_none(s: str) -> Option<u64> {
+    try { Option.Some(parse_number(s)?) } catch { Usage {} => Option.None }
+}
+
+test "option numbers are Python's" {
+    assert number_or_none("0") == Option.Some(0)
+    assert number_or_none("0X20_00") == Option.Some(8192)
+    assert number_or_none("0o700") == Option.Some(448)
+    assert number_or_none("0b1_0_1") == Option.Some(5)
+    assert number_or_none("1__2_") == Option.Some(12)
+    assert number_or_none("18446744073709551615") == Option.Some(std.u64.MAX)
+    for s in ["", "+1", "-1", "01", "0_", "0x", "0b2", "0o8", "_1", "0x_1", "18446744073709551616"] {
+        assert number_or_none(s).is_none()
+    }
+}
+
+test "opcode operands" {
+    // One of each kind, from split.py's ONE and TWO.
+    for (op, kind) in [(0x89u8, 8u8), (0x04, 1), (0x05, 2), (0xb8, 3), (0x74, 4), (0xe8, 5), (0xe9, 6), (0xf7, 15), (0x90, 0)] {
+        assert heddle.reader.operands(op, false) == kind
+    }
+    for (op, kind) in [(0x05u8, 0u8), (0x84, 6), (0x70, 9), (0xb6, 8), (0xc8, 0)] {
+        assert heddle.reader.operands(op, true) == kind
+    }
+}

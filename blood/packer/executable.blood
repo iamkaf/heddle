@@ -1,0 +1,67 @@
+/// Where a program's code is, from its ELF or PE headers.
+namespace heddle
+
+/// The code's file offsets: `lo` inclusive, `hi` exclusive.
+@derive(Copy, Eq)
+pub struct Range { pub lo: u64, pub hi: u64 }
+
+/// The little-endian number of `width` bytes at `at`.
+fn read(d: [u8], at: u64, width: u64) -> u64 fails { Error } {
+    if at > d.len || width > d.len - at { fail Error.Headers }
+    let v: u64 = 0
+    for i in 0..width { v = v | d[at + i].to_u64() << (8 * i) }
+    v
+}
+
+fn has(d: [u8], at: u64, what: [u8]) -> bool {
+    at <= d.len && what.len <= d.len - at && std.bytes.eq(d[at..at + what.len], what)
+}
+
+fn elf_text(d: [u8]) -> Range fails { Error } {
+    let table = read(d, 40, 8)?
+    let step = read(d, 58, 2)?
+    let count = read(d, 60, 2)?
+    let names = read(d, 62, 2)?
+    if step < 64 || names >= count || table > d.len || step * count > d.len - table { fail Error.ElfTable }
+    // A string table that starts or runs past the file's end is cut there.
+    let start = read(d, table + step * names + 24, 8)?
+    let size = read(d, table + step * names + 32, 8)?
+    let strings: [u8] = if start > d.len { d[0..0] } else { d[start..start + std.num.min(size, d.len - start)] }
+    for i in 0..count {
+        let entry = table + i * step
+        if has(strings, read(d, entry, 4)?, b".text\0") && read(d, entry + 4, 4)? == 1
+            && read(d, entry + 8, 8)? & 4 != 0 {
+            return Range { lo: read(d, entry + 24, 8)?, hi: read(d, entry + 32, 8)? }
+        }
+    }
+    fail Error.ElfText
+}
+
+fn pe_text(d: [u8]) -> Range fails { Error } {
+    let pe = read(d, 60, 4)?
+    if !has(d, pe, b"PE\0\0\x64\x86") { fail Error.NotX64Pe }
+    let count = read(d, pe + 6, 2)?
+    let sections = pe + 24 + read(d, pe + 20, 2)?
+    for i in 0..count {
+        let entry = sections + i * 40
+        if has(d, entry, b".text\0\0\0") {
+            let size = std.num.min(read(d, entry + 8, 4)?, read(d, entry + 16, 4)?)
+            return Range { lo: read(d, entry + 20, 4)?, hi: size }
+        }
+    }
+    fail Error.PeText
+}
+
+/// The .text section of a little-endian x86-64 ELF or PE.
+pub fn code_bounds(d: [u8]) -> Range fails { Error } {
+    // Both give the section's offset and size.
+    let text = if has(d, 0, b"\x7fELF\x02\x01") && read(d, 18, 2)? == 62 {
+        elf_text(d)?
+    } else if has(d, 0, b"MZ") {
+        pe_text(d)?
+    } else {
+        fail Error.RawImage
+    }
+    if text.lo > d.len || text.hi > d.len - text.lo { fail Error.CodePastEnd }
+    Range { lo: text.lo, hi: text.lo + text.hi }
+}

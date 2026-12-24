@@ -1,0 +1,10 @@
+[package]
+name = "heddle-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+heddle = { path = "../../../rust" }
+
+[workspace]

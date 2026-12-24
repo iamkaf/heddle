@@ -1,0 +1,10 @@
+namespace heddle.cabi
+
+/// `heddle_decode`, with lengths as `size_t`. Zero means success.
+@export("heddle_blood_decode")
+pub fn decode(member: [u8], mut image: [u8], mut scratch: [u8]) -> i32 {
+    try {
+        heddle.reader.decode(member, mut image, mut scratch)?
+        0
+    } catch { heddle.reader.Refused {} => 1 }
+}

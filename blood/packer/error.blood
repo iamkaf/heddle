@@ -1,0 +1,41 @@
+namespace heddle
+
+/// Why an image was not packed, in the C packer's words.
+@derive(Copy, Eq)
+pub enum Error {
+    Bounds,
+    ImageTooLarge,
+    MemberTooLarge,
+    Encoder,
+    MemberDiffers,
+    FieldsDiffer,
+    Headers,
+    ElfTable,
+    ElfText,
+    NotX64Pe,
+    PeText,
+    RawImage,
+    CodePastEnd,
+    MemberHeader,
+    Member,
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Bounds => "invalid image size or code bounds",
+        .ImageTooLarge => "an image is at most 0xffffff00 bytes",
+        .MemberTooLarge => "a member is at most 4 GiB - 1 bytes, the C reader's limit",
+        .Encoder => "the LZMA encoder failed",
+        .MemberDiffers => "the member does not make the input again",
+        .FieldsDiffer => "the fields do not make the input again",
+        .Headers => "invalid executable headers",
+        .ElfTable => "invalid ELF section table",
+        .ElfText => "missing executable .text",
+        .NotX64Pe => "expected x86-64 PE",
+        .PeText => "missing PE .text",
+        .RawImage => "supply --code LO HI for a raw image",
+        .CodePastEnd => "code runs past end of file",
+        .MemberHeader => "invalid header or size limit exceeded",
+        .Member => "invalid member",
+    }
+}

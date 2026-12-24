@@ -1,0 +1,268 @@
+/// The opcode dictionary (FORMAT.md, "Dictionary"), as `opcodes.py` chooses it.
+namespace heddle
+
+/// The bytes of an instruction in the OP stream, at most seven.
+@derive(Copy)
+struct Form {
+    /// The length, then the bytes, the first lowest.
+    key: u64,
+    count: u32,
+    /// The first instruction that has it.
+    first: u32,
+    /// How often the form before it is the one before its first.
+    matches: u32,
+    row: Option<u32>,
+}
+
+/// An instruction too long for a row has no form.
+const NO_FORM: u32 = 0xffff_ffff
+
+/// The forms' order in the table: by length, then by their bytes from the first.
+fn Form.order(f: Form) -> u64 {
+    f.key & 0xff00_0000_0000_0000 | (f.key << 8).swap_bytes()
+}
+
+/// The forms of the instructions between `offsets`, in order of appearance, and each
+/// instruction's form.
+struct Index { forms: Vec<Form>, ids: Vec<u32> }
+
+@overflow(wrap)
+fn slot_of(key: u64, mask: u64) -> u64 { key * 0x9e37_79b9_7f4a_7c15 >> 20 & mask }
+
+fn Index.build(ops: [u8], offsets: [u32]) -> Index {
+    let count = offsets.len - 1
+    let size: u64 = 1
+    while size < 2 * count + 2 { size *= 2 }
+    let slots: Vec<u32> = Vec.filled(size, NO_FORM)
+    let forms: Vec<Form> = []
+    let ids: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let from = offsets[i].to_u64()
+        let length = offsets[i + 1].to_u64() - from
+        if length > 7 {
+            ids.push(NO_FORM)
+            continue
+        }
+        let key = length << 56
+        for j in 0..length { key = key | ops[from + j].to_u64() << (8 * j) }
+        let h = slot_of(key, size - 1)
+        while slots[h] != NO_FORM && forms[slots[h].to_u64()].key != key { h = h + 1 & size - 1 }
+        if slots[h] == NO_FORM {
+            slots[h] = forms.len().to_u32()
+            forms.push(Form { key, count: 0, first: i.to_u32(), matches: 0, row: .None })
+        }
+        let id = slots[h]
+        ids.push(id)
+        forms[id.to_u64()].count += 1
+        let first = forms[id.to_u64()].first.to_u64()
+        if first != 0 && ids[i - 1] == ids[first - 1] { forms[id.to_u64()].matches += 1 }
+    }
+    Index { forms, ids }
+}
+
+/// Joins a form to the one before it where that pair is common and makes up at least three
+/// quarters of the form's uses, never past a seven-byte row.
+fn Index.combine(x: Index, offsets: [u32]) -> Vec<u32> {
+    let kept: Vec<u32> = []
+    for i in 0..x.ids.len() {
+        if i != 0 && x.ids[i] != NO_FORM {
+            let f = x.forms[x.ids[i].to_u64()]
+            if f.matches >= 16 && f.matches >= f.count - f.count / 4 && x.ids[i - 1] == x.ids[f.first.to_u64() - 1]
+                && offsets[i + 1] - kept[kept.len() - 1] <= 7 {
+                continue
+            }
+        }
+        kept.push(offsets[i])
+    }
+    kept.push(offsets[x.ids.len()])
+    kept
+}
+
+/// How a table's rows are named: `short` by one-byte tags, the rest by a tag and a byte.
+@derive(Copy)
+struct Tags { rows: u64, short: u64 }
+
+fn Tags.of(rows: u64) -> Tags { Tags { rows, short: 255 - (rows - 1) / 255 } }
+
+/// The two bytes of a long tag for `row`.
+fn Tags.long(t: Tags, row: u64) -> (u64, u64) {
+    let index = row - t.short
+    (t.short + 1 + index % (255 - t.short), index / (255 - t.short))
+}
+
+fn sort_rows(mut rank: [u32], forms: Vec<Form>) {
+    std.slice.sort_unstable_by(mut rank, { (a: u32, b: u32) -> Ordering =>
+        forms[a.to_u64()].order().cmp(forms[b.to_u64()].order())
+    })
+}
+
+/// Even a form seen once can cost less as a long tag than as a literal, so this keeps up to the
+/// format's most rows, commonest first. Empty when no form repeats.
+pub fn encode_dictionary(ops: [u8], tokens: [u32]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if tokens.len < 2 { return out }
+    let offsets = tokens.to_vec()
+    let index = Index.build(ops, offsets)
+    // Pairs only for large tables, where long tags' first bytes fill a whole literal context.
+    if index.forms.len() > 32 * 255 {
+        let combined = index.combine(offsets)
+        if combined.len() < offsets.len() {
+            offsets = move combined
+            index = Index.build(ops, offsets)
+        }
+    }
+    let Index { forms, ids } = move index
+    let rank: Vec<u32> = Vec.with_capacity(forms.len())
+    for i in 0..forms.len() { rank.push(i.to_u32()) }
+    std.slice.sort_unstable_by(mut rank.view_of_mut(), { (a: u32, b: u32) -> Ordering =>
+        let x = forms[a.to_u64()]
+        let y = forms[b.to_u64()]
+        if x.count != y.count { y.count.cmp(x.count) } else { x.first.cmp(y.first) }
+    })
+    let rows = std.num.min(forms.len(), heddle.reader.MAX_ROWS)
+    if rows == 0 || forms[rank[0].to_u64()].count < 2 { return out }
+
+    // With lc=3 each run of 32 previous bytes shares a literal model: align the long tags' first
+    // bytes in large tables.
+    let pages = (rows - 1) / 255
+    let aligned = (pages + 31) / 32 * 32 * 255 + 1
+    let tags = Tags.of(if pages > 32 && rows < aligned && aligned <= heddle.reader.MAX_ROWS { aligned } else { rows })
+    let shorts = std.num.min(tags.short, rows)
+    // Frequent long tags get low second bytes. Sorting inside each band keeps the deltas small.
+    let frequent = shorts
+    while frequent < rows && forms[rank[frequent].to_u64()].count >= 24 { frequent += 1 }
+    sort_rows(mut rank.slice_mut(0, shorts), forms)
+    sort_rows(mut rank.slice_mut(shorts, frequent), forms)
+    sort_rows(mut rank.slice_mut(frequent, rows), forms)
+    for i in 0..rows { forms[rank[i].to_u64()].row = .Some(i.to_u32()) }
+    if tags.short >= 32 && 255 - tags.short >= 32 {
+        cluster(mut rank, forms, ids, tags, shorts)
+        for i in 0..shorts { forms[rank[i].to_u64()].row = .Some(i.to_u32()) }
+    }
+
+    out.push_u16_le(tags.rows.to_u16())
+    for lane in 0..8u64 {               // the length, then the bytes, each column delta coded
+        let shift = if lane == 0 { 56 } else { 8 * (lane - 1) }
+        let before: u64 = 0
+        for i in 0..rows {
+            let b = forms[rank[i].to_u64()].key >> shift & 255
+            out.push_byte((b + 256 - before & 255).to_u8())
+            before = b
+        }
+        for _ in rows..tags.rows { out.push_byte(0) }   // unused rows repeat the last
+    }
+    // Instructions without a row, back to back, are literal spans.
+    let literals = offsets[0].to_u64()
+    for i in 0..ids.len() {
+        if ids[i] == NO_FORM { continue }
+        let .Some(row) = forms[ids[i].to_u64()].row else { continue }
+        push_literals(mut out, ops[literals..offsets[i].to_u64()])
+        literals = offsets[i + 1].to_u64()
+        if row.to_u64() < tags.short {
+            out.push_byte((row + 1).to_u8())
+        } else {
+            let (first, second) = tags.long(row.to_u64())
+            out.push_byte(first.to_u8())
+            out.push_byte(second.to_u8())
+        }
+    }
+    push_literals(mut out, ops[literals..offsets[ids.len()].to_u64()])
+    out
+}
+
+fn push_literals(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let at: u64 = 0
+    while at < bytes.len {
+        let n = std.num.min(bytes.len - at, 255)
+        out.push_byte(0)
+        out.push_byte(n.to_u8())
+        out.push_bytes(bytes[at..at + n])
+        at += n
+    }
+}
+
+/// The bits `n` takes.
+@inline
+fn bit_length(n: u64) -> i64 { 64 - n.leading_zeros().to_i64() }
+
+/// Groups the short tags by the bytes that follow them. With lc=3, each group of 32 shares a
+/// literal model. Long tags add followers to the model of their second byte, but keep their
+/// places.
+@overflow(wrap)
+fn cluster(mut rank: Vec<u32>, forms: Vec<Form>, ids: Vec<u32>, tags: Tags, shorts: u64) {
+    // How often each byte follows each short tag, then each model of a second byte.
+    let follows: Vec<u32> = Vec.filled((256 + 8) * 256, 0)
+    let previous: u64 = 0
+    for id in ids {
+        let row: Option<u32> = if id == NO_FORM { .None } else { forms[id.to_u64()].row }
+        let .Some(r) = row else {
+            previous = 0
+            continue
+        }
+        let first = r.to_u64() + 1
+        let tail = first
+        if r.to_u64() >= tags.short {
+            let (tag, second) = tags.long(r.to_u64())
+            first = tag
+            tail = 256 + (second >> 5)
+        }
+        if previous != 0 { follows[previous * 256 + first] += 1 }
+        previous = tail
+    }
+
+    let order: [u32; 256] = [0; 256]
+    for i in 1..=shorts { order[i] = i.to_u32() }
+    for _ in 0..12u32 {
+        // Estimate the bits each tag's followers cost in each model, by the tag's first number,
+        // so that swaps within a pass need no recount.
+        let cost: [i64; 2048] = [0; 2048]
+        for g in 0..=shorts >> 5 {
+            let hist: [u64; 256] = [0; 256]
+            let total: u64 = 0
+            for b in 0..256u64 {
+                hist[b] = 1 + follows[(256 + g) * 256 + b].to_u64()
+                for i in 1..=shorts {
+                    if i >> 5 == g { hist[b] += follows[order[i].to_u64() * 256 + b].to_u64() }
+                }
+                total += hist[b]
+            }
+            for b in 0..256u64 {
+                let price = bit_length(total) - bit_length(hist[b])
+                for i in 1..=shorts { cost[g * 256 + i] += price * follows[i * 256 + b].to_i64() }
+            }
+        }
+        let changed = false
+        for i in 1..=shorts {
+            let a = (i >> 5) * 256
+            let x = order[i].to_u64()
+            let best = i
+            let gain: i64 = 0
+            for j in 1..=shorts {
+                let b = (j >> 5) * 256
+                let y = order[j].to_u64()
+                let saved = cost[a + x] + cost[b + y] - cost[a + y] - cost[b + x]
+                if saved > gain {
+                    best = j
+                    gain = saved
+                }
+            }
+            if gain != 0 {
+                let swapped = order[i]
+                order[i] = order[best]
+                order[best] = swapped
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+
+    // Keep the order by length and bytes inside each model.
+    for i in 1..=shorts { order[i] = rank[order[i].to_u64() - 1] }
+    let i: u64 = 1
+    while i <= shorts {
+        let end = std.num.min((i / 32 + 1) * 32, shorts + 1)
+        sort_rows(mut order[i..end], forms)
+        i = end
+    }
+    for i in 0..shorts { rank[i] = order[i + 1] }
+}
